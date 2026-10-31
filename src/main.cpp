@@ -32,6 +32,7 @@ static const wchar_t* KWND       = L"AppLauncherMainWnd";
 static const wchar_t* KWND_DETAIL= L"AppLauncherDetailWnd";
 static const wchar_t* KDATA      = L"启动器列表.txt";
 static const wchar_t* KSHORTCUT  = L"应用启动器.lnk";
+static const wchar_t* KLINKCACHE = L"_links";
 static const wchar_t* KTITLE     = L"应用启动器";
 
 static HINSTANCE g_hInst = nullptr;
@@ -74,14 +75,16 @@ enum { HT_NONE = 0, HT_CARD = 1000, HT_IMPORT = 2001, HT_MIN = 2002, HT_CLOSE = 
 
 // ---------------------------------------------------------------- 数据结构 --
 struct Entry {
-    wstring file;      // 快捷方式 (.lnk/.url/.exe) 全路径
+    wstring file;      // 源路径（.lnk/.exe/.url）；可能已被用户删除
     wstring name;      // 显示名（与资源管理器一致：去掉 .lnk）
-    wstring target;    // 真实目标路径
+    wstring target;    // 真实目标路径（持久化：源快捷方式被删后仍靠它启动）
     wstring args;      // 命令行参数
     wstring workdir;   // 起始位置
     wstring desc;      // 说明
     wstring iconloc;   // 图标位置
-    bool    isLink = false;
+    bool    isLink = false;   // 来源是快捷方式
+    bool    runAs = false;    // 源快捷方式要求「以管理员身份运行」
+    bool    owned = false;    // file 是本程序复制到 _links 缓存里的副本
     Bitmap* bmp = nullptr;
 };
 
@@ -142,6 +145,73 @@ static wstring ExpandEnv(const wstring& s) {
     wchar_t buf[32768];
     DWORD n = ExpandEnvironmentStringsW(s.c_str(), buf, 32768);
     return (n > 0 && n < 32768) ? wstring(buf) : s;
+}
+
+// 列表文件以 TAB 分隔字段，写入前把字段里的 TAB/换行换成空格
+// （Windows 文件名本身不允许这些字符，只有命令行参数可能出现）
+static wstring SanitizeField(const wstring& s) {
+    wstring o;
+    o.reserve(s.size());
+    for (wchar_t c : s) o.push_back((c == L'\t' || c == L'\r' || c == L'\n') ? L' ' : c);
+    return o;
+}
+
+static vector<wstring> SplitTabs(const wstring& line) {
+    vector<wstring> out;
+    size_t pos = 0;
+    while (true) {
+        size_t t = line.find(L'\t', pos);
+        if (t == wstring::npos) { out.push_back(line.substr(pos)); break; }
+        out.push_back(line.substr(pos, t - pos));
+        pos = t + 1;
+    }
+    return out;
+}
+
+// 相对本程序目录的条目只写文件名，整个文件夹搬走后依然可用
+static wstring RelPathFor(const wstring& full) {
+    wstring d = DirOf(full);
+    if (!d.empty() && _wcsicmp(d.c_str(), g_exeDir.c_str()) == 0) return full.substr(d.size() + 1);
+    return full;
+}
+
+static wstring AbsPathFor(const wstring& p) {
+    if (p.size() > 2 && p[1] != L':' && p.find(L'\\') == wstring::npos)
+        return g_exeDir + L"\\" + p;
+    return p;
+}
+
+// 在注册表 App Paths 里按 exe 名重新定位（程序被移动/重装后的自愈手段）
+static bool TryAppPaths(const wstring& exeName, wstring& outPath) {
+    if (exeName.empty()) return false;
+    struct Root { HKEY h; const wchar_t* sub; };
+    const Root roots[] = {
+        { HKEY_CURRENT_USER,  L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths" },
+        { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths" },
+        { HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths" },
+    };
+    for (const auto& r : roots) {
+        HKEY hk = nullptr;
+        if (RegOpenKeyExW(r.h, r.sub, 0, KEY_READ | KEY_WOW64_64KEY, &hk) != ERROR_SUCCESS) continue;
+        HKEY sub = nullptr;
+        if (RegOpenKeyExW(hk, exeName.c_str(), 0, KEY_READ, &sub) == ERROR_SUCCESS) {
+            wchar_t buf[2048];
+            DWORD n = sizeof(buf), type = 0;
+            if (RegQueryValueExW(sub, nullptr, nullptr, &type, (LPBYTE)buf, &n) == ERROR_SUCCESS &&
+                (type == REG_SZ || type == REG_EXPAND_SZ)) {
+                wstring v = buf;
+                RegCloseKey(sub);
+                RegCloseKey(hk);
+                if (v.size() >= 2 && v.front() == L'"' && v.back() == L'"') v = v.substr(1, v.size() - 2);
+                v = ExpandEnv(v);
+                if (FileExists(v)) { outPath = v; return true; }
+                continue;
+            }
+            RegCloseKey(sub);
+        }
+        RegCloseKey(hk);
+    }
+    return false;
 }
 
 // ------------------------------------------------------------ 文本文件读写 --
@@ -214,6 +284,13 @@ static bool ResolveLink(Entry& e) {
             int iconIdx = 0;
             if (SUCCEEDED(psl->GetIconLocation(buf, MAX_PATH * 2, &iconIdx)) && buf[0])
                 e.iconloc = ExpandEnv(buf);
+            // 「以管理员身份运行」标记：源快捷方式删掉后要靠它继续提权启动
+            IShellLinkDataList* dl = nullptr;
+            if (SUCCEEDED(psl->QueryInterface(IID_IShellLinkDataList, (void**)&dl))) {
+                DWORD flags = 0;
+                if (SUCCEEDED(dl->GetFlags(&flags)) && (flags & SLDF_RUNAS_USER)) e.runAs = true;
+                dl->Release();
+            }
             ok = true;
         }
         ppf->Release();
@@ -337,14 +414,47 @@ static bool IsSelfTarget(const wstring& target) {
     return _wcsicmp(target.c_str(), g_exePath.c_str()) == 0;
 }
 
-static bool BuildEntryFromPath(const wstring& path, Entry& e) {
-    if (!FileExists(path)) return false;
+// 条目当前还能不能启动：目标在，或者源文件还在
+static bool EntryCanLaunch(const Entry& e) {
+    if (!e.target.empty() && FileExists(e.target)) return true;
+    if (!e.file.empty() && FileExists(e.file)) return true;
+    return false;
+}
+
+// 源快捷方式已被用户删除（但目标还在，属于可自愈状态）
+static bool EntrySourceGone(const Entry& e) {
+    return e.isLink && !e.file.empty() && !FileExists(e.file);
+}
+
+// 把 .lnk 复制到程序目录下的 _links 缓存：应用商店(UWP)一类没有目标路径的
+// 快捷方式只有靠副本才能脱离源文件独立工作
+static bool CacheLink(const wstring& src, wstring& outPath) {
+    wstring dir = g_exeDir + L"\\" + KLINKCACHE;
+    CreateDirectoryW(dir.c_str(), nullptr);
+    wstring dst = dir + L"\\" + BaseNoExt(src) + L".lnk";
+    if (!CopyFileW(src.c_str(), dst.c_str(), FALSE)) return false;
+    outPath = dst;
+    return true;
+}
+
+static bool BuildEntryFromPath(const wstring& path, Entry& e, bool allowMissing = false) {
+    if (!FileExists(path)) {
+        if (!allowMissing) return false;
+        e.file = path;
+        e.name = DisplayName(path);
+        return true;
+    }
     e.file = path;
     wstring ext = ExtOf(path);
     if (_wcsicmp(ext.c_str(), L".lnk") == 0) {
         e.isLink = true;
         ResolveLink(e);
         if (IsSelfTarget(e.target)) return false;   // 不收录指向自己的快捷方式
+        if (e.target.empty()) {
+            // 没有目标路径（UWP / 特殊链接）：留一份副本，彻底摆脱对源文件的依赖
+            wstring cached;
+            if (CacheLink(path, cached)) { e.file = cached; e.owned = true; }
+        }
     } else {
         e.target = path;
         e.workdir = DirOf(path);
@@ -353,16 +463,26 @@ static bool BuildEntryFromPath(const wstring& path, Entry& e) {
     return true;
 }
 
+// 列表文件 v2：每行一条，字段以 TAB 分隔
+//   2 | 显示名 | 目标路径 | 命令行参数 | 起始位置 | 图标位置 | 源路径 | 说明
+// 源路径只是「出处」，删掉桌面上的原始快捷方式不影响启动；
+// 目标路径才是真正的启动依据。
 static void SaveData() {
     wstring out;
-    out += L"# 应用启动器 · 列表文件\r\n";
-    out += L"# 每行一个快捷方式/程序路径，可手动编辑；顺序即显示顺序\r\n";
+    out += L"# 应用启动器 · 列表文件 v2\r\n";
+    out += L"# 字段以 TAB 分隔：显示名 / 目标 / 参数 / 起始位置 / 图标 / 源路径 / 说明\r\n";
+    out += L"# 源路径只是出处，删除后仍会按「目标」直接启动；可手工编辑\r\n";
     out += g_sortByName ? L"# sort=name\r\n" : L"# sort=added\r\n";
     for (size_t i = 0; i < g_items.size(); ++i) {
-        wstring f = g_items[i].file;
-        wstring d = DirOf(f);
-        if (!d.empty() && _wcsicmp(d.c_str(), g_exeDir.c_str()) == 0) f = f.substr(d.size() + 1);
-        out += f;
+        Entry& e = g_items[i];
+        out += L"2\t";
+        out += SanitizeField(e.name);       out += L"\t";
+        out += SanitizeField(e.target);     out += L"\t";
+        out += SanitizeField(e.args);       out += L"\t";
+        out += SanitizeField(e.workdir);    out += L"\t";
+        out += SanitizeField(e.iconloc);    out += L"\t";
+        out += SanitizeField(RelPathFor(e.file)); out += L"\t";
+        out += SanitizeField(e.desc);
         out += L"\r\n";
     }
     WriteTextFile(g_dataPath, out);
@@ -380,12 +500,20 @@ static void Layout(bool center);
 static bool AddPaths(const vector<wstring>& paths, bool silent) {
     int added = 0;
     for (const auto& p : paths) {
-        bool dup = false;
-        for (const auto& e : g_items)
-            if (_wcsicmp(e.file.c_str(), p.c_str()) == 0) { dup = true; break; }
-        if (dup) continue;
         Entry e;
         if (!BuildEntryFromPath(p, e)) continue;
+        // 去重按「目标 + 参数」判定：桌面和开始菜单各有一个快捷方式指向同一程序时，
+        // 不应该出现两条
+        bool dup = false;
+        for (const auto& it : g_items) {
+            if (!e.target.empty() && !it.target.empty()) {
+                if (_wcsicmp(e.target.c_str(), it.target.c_str()) == 0 &&
+                    _wcsicmp(e.args.c_str(), it.args.c_str()) == 0) { dup = true; break; }
+            } else if (_wcsicmp(it.file.c_str(), p.c_str()) == 0) {
+                dup = true; break;
+            }
+        }
+        if (dup) continue;
         g_items.push_back(e);
         ++added;
     }
@@ -428,8 +556,8 @@ static void LoadData() {
         SaveData();
         return;
     }
+    bool upgraded = false;   // 是否需要把旧格式写回新格式
     size_t pos = 0;
-    vector<wstring> paths;
     while (pos <= txt.size()) {
         size_t nl = txt.find(L'\n', pos);
         wstring line = (nl == wstring::npos) ? txt.substr(pos) : txt.substr(pos, nl - pos);
@@ -441,29 +569,45 @@ static void LoadData() {
             if (line.find(L"sort=added") != wstring::npos) g_sortByName = false;
             continue;
         }
-        paths.push_back(line);
-    }
-    for (const auto& raw : paths) {
-        wstring p = raw;
-        if (p.size() > 2 && p[1] != L':' && p.find(L'\\') == wstring::npos)
-            p = g_exeDir + L"\\" + p;   // 相对本目录的文件名
-        bool dup = false;
-        for (const auto& e : g_items)
-            if (_wcsicmp(e.file.c_str(), p.c_str()) == 0) { dup = true; break; }
-        if (dup) continue;
-        Entry e;
-        e.file = p;
-        wstring ext = ExtOf(p);
-        if (FileExists(p)) {
-            if (_wcsicmp(ext.c_str(), L".lnk") == 0) { e.isLink = true; ResolveLink(e); }
-            else { e.target = p; e.workdir = DirOf(p); }
+
+        if (line.rfind(L"2\t", 0) == 0) {
+            // ---- v2：直接使用已解析好的启动配方，不再依赖源快捷方式 ----
+            vector<wstring> f = SplitTabs(line);
+            if (f.size() < 7) continue;
+            Entry e;
+            e.name    = f[1];
+            e.target  = f[2];
+            e.args    = f[3];
+            e.workdir = f[4];
+            e.iconloc = f[5];
+            e.file    = AbsPathFor(f[6]);
+            e.desc    = (f.size() > 7) ? f[7] : L"";
+            e.isLink  = (_wcsicmp(ExtOf(e.file).c_str(), L".lnk") == 0);
+            if (e.target.empty() && e.file.empty()) continue;
+            if (IsSelfTarget(e.target)) continue;
+            g_items.push_back(e);
+        } else {
+            // ---- v1 旧格式：一行一个路径，现场解析后升级 ----
+            wstring p = AbsPathFor(line);
+            Entry e;
+            if (!BuildEntryFromPath(p, e, true)) continue;   // 指向自己，跳过
+            if (e.target.empty() && !FileExists(p)) {
+                // 源文件已经不在了：按名字去注册表 App Paths 里找一次
+                wstring guess = BaseNoExt(p);
+                if (ExtOf(guess).empty()) guess += L".exe";
+                wstring found;
+                if (TryAppPaths(guess, found)) {
+                    e.target = found;
+                    e.workdir = DirOf(found);
+                }
+            }
+            upgraded = true;
+            g_items.push_back(e);
         }
-        e.name = DisplayName(p);
-        if (IsSelfTarget(e.target)) continue;
-        g_items.push_back(e);
     }
     SortItems();
     RefreshIcons();
+    if (upgraded) SaveData();   // 旧格式原地升级为 v2
 }
 
 // ------------------------------------------------------------ 生成主快捷方式 --
@@ -673,7 +817,7 @@ static void DrawCard(Graphics& g, int i, const RectF& r) {
     Entry& e = g_items[i];
     bool hov = (g_ui.hoverCard == i);
     bool prs = (g_ui.pressCard == i);
-    bool alive = FileExists(e.file);
+    bool alive = EntryCanLaunch(e);
 
     Color fill = prs ? kCardPress : (hov ? kCardHover : kCard);
     Color border = (hov || prs) ? kBorderHov : kBorder;
@@ -780,9 +924,17 @@ static void PaintContent(Graphics& g, int W, int H) {
         Color col = kFaint;
         if (g_ui.hoverCard >= 0 && g_ui.hoverCard < (int)g_items.size()) {
             Entry& e = g_items[g_ui.hoverCard];
-            if (!FileExists(e.file)) { s = L"文件已不存在：" + e.file; col = C(200, 92, 84); }
-            else if (!e.target.empty()) s = L"目标：" + e.target;
-            else s = L"位置：" + e.file;
+            if (!EntryCanLaunch(e)) {
+                s = L"目标不可用：" + (e.target.empty() ? e.file : e.target);
+                col = C(200, 92, 84);
+            } else if (EntrySourceGone(e)) {
+                s = L"源快捷方式已移除 · 直接启动：" + e.target;
+                col = C(178, 116, 24);
+            } else if (!e.target.empty()) {
+                s = L"目标：" + e.target;
+            } else {
+                s = L"位置：" + e.file;
+            }
         } else {
             s = L"左键启动 · 右键菜单 · 可拖入 .lnk 添加";
         }
@@ -857,20 +1009,62 @@ static void UpdateHover(POINT p) {
 }
 
 // ---------------------------------------------------------------- 动作实现 --
+// 自动重新定位：目标不见了就按 exe 名去注册表 App Paths 找一次（重装/升级场景）
+static bool AutoRelocate(Entry& e) {
+    wstring guess = BaseNoExt(e.target.empty() ? e.file : e.target);
+    if (ExtOf(guess).empty()) guess += L".exe";
+    wstring found;
+    if (!TryAppPaths(guess, found)) return false;
+    e.target = found;
+    if (e.workdir.empty()) e.workdir = DirOf(found);
+    SaveData();
+    if (e.bmp) { delete e.bmp; e.bmp = nullptr; }
+    LoadEntryIcon(e);
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+    return true;
+}
+
 static void LaunchEntry(int idx) {
     if (idx < 0 || idx >= (int)g_items.size()) return;
     Entry& e = g_items[idx];
-    if (!FileExists(e.file)) {
-        MessageBoxW(g_hwnd, (L"该快捷方式已不存在：\r\n" + e.file).c_str(), KTITLE,
-                    MB_OK | MB_ICONWARNING);
+
+    wstring lpFile, lpParams, lpDir;
+    bool viaLink = false;
+
+    if (!e.target.empty() && FileExists(e.target)) {
+        if (e.isLink && FileExists(e.file)) {
+            // 源快捷方式还在：交给 shell 启动，保留「以管理员身份运行」等语义
+            lpFile = e.file;
+            viaLink = true;
+        } else {
+            // 源快捷方式已被删除：直接按持久化的「目标 + 参数 + 起始位置」启动
+            lpFile = e.target;
+            lpParams = e.args;
+            lpDir = e.workdir.empty() ? DirOf(e.target) : e.workdir;
+        }
+    } else if (!e.file.empty() && FileExists(e.file)) {
+        lpFile = e.file;      // 目标为空或已失效，但快捷方式/程序本身还在
+    } else if (AutoRelocate(e)) {
+        lpFile = e.target;
+        lpParams = e.args;
+        lpDir = e.workdir.empty() ? DirOf(e.target) : e.workdir;
+    } else {
+        wstring buf = L"找不到这个程序了：\r\n";
+        buf += (e.target.empty() ? e.file : e.target);
+        buf += L"\r\n\r\n源快捷方式：\r\n" + e.file +
+               L"\r\n\r\n它可能被移动、卸载，或被清理软件清理了。\r\n右键选择「重新定位…」可以指定新的程序位置。";
+        MessageBoxW(g_hwnd, buf.c_str(), KTITLE, MB_OK | MB_ICONWARNING);
         return;
     }
+
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
     sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
     sei.hwnd = g_hwnd;
-    sei.lpVerb = L"open";
-    sei.lpFile = e.file.c_str();
+    sei.lpVerb = (e.runAs && !viaLink) ? L"runas" : L"open";
+    sei.lpFile = lpFile.c_str();
+    sei.lpParameters = lpParams.empty() ? nullptr : lpParams.c_str();
+    sei.lpDirectory = lpDir.empty() ? nullptr : lpDir.c_str();
     sei.nShow = SW_SHOWNORMAL;
     if (!ShellExecuteExW(&sei)) {
         wchar_t buf[1024];
@@ -881,6 +1075,39 @@ static void LaunchEntry(int idx) {
     // 启动成功 —— 本程序立即退出，不留后台进程
     g_quitting = true;
     DestroyWindow(g_hwnd);
+}
+
+// 手动重新定位：让用户重新挑一个 exe / lnk
+static void RelocateEntry(int idx) {
+    if (idx < 0 || idx >= (int)g_items.size()) return;
+    wchar_t buf[MAX_PATH] = {};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = L"程序与快捷方式 (*.exe;*.lnk)\0*.exe;*.lnk\0程序 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0\0";
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = L"为该条目重新选择程序位置";
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    Entry fresh;
+    if (!BuildEntryFromPath(buf, fresh)) return;
+    Entry& e = g_items[idx];
+    e.file = fresh.file;
+    e.target = fresh.target;
+    e.args = fresh.args;
+    e.workdir = fresh.workdir;
+    e.iconloc = fresh.iconloc;
+    e.desc = fresh.desc;
+    e.isLink = fresh.isLink;
+    e.runAs = fresh.runAs;
+    e.owned = fresh.owned;
+    if (e.bmp) { delete e.bmp; e.bmp = nullptr; }
+    LoadEntryIcon(e);
+    SaveData();
+    Layout(false);
+    InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
 static void OpenLocation(int idx) {
@@ -898,12 +1125,20 @@ static void OpenLocation(int idx) {
 
 static void ShowProperties(int idx) {
     if (idx < 0 || idx >= (int)g_items.size()) return;
+    Entry& e = g_items[idx];
+    wstring f = e.file;
+    if (f.empty() || !FileExists(f)) f = e.target;   // 源快捷方式没了就看目标的属性
+    if (f.empty() || !FileExists(f)) {
+        MessageBoxW(g_hwnd, L"该条目的源文件和目标都不存在，无法显示属性。", KTITLE,
+                    MB_OK | MB_ICONINFORMATION);
+        return;
+    }
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
     sei.fMask = SEE_MASK_INVOKEIDLIST;
     sei.hwnd = g_hwnd;
     sei.lpVerb = L"properties";
-    sei.lpFile = g_items[idx].file.c_str();
+    sei.lpFile = f.c_str();
     sei.nShow = SW_SHOW;
     ShellExecuteExW(&sei);
 }
@@ -939,17 +1174,20 @@ static wstring DetailValue(int idx, int row) {
     switch (row) {
     case 0: return e.name;
     case 1:
-        if (e.isLink) return L"快捷方式 (.lnk)";
+        if (e.isLink) return EntrySourceGone(e) ? L"快捷方式（.lnk，源已移除）" : L"快捷方式 (.lnk)";
         if (_wcsicmp(ExtOf(e.file).c_str(), L".url") == 0) return L"Internet 快捷方式 (.url)";
         return L"应用程序 (.exe)";
     case 2: return e.target.empty() ? L"（未解析到目标）" : e.target;
     case 3: return e.workdir;
     case 4: return e.args;
     case 5: return e.desc;
+    case 6:
+        if (e.file.empty()) return L"";
+        return e.file + (FileExists(e.file) ? L"" : L"　（已删除，仍可按「目标」启动）");
     }
     return L"";
 }
-static const wchar_t* kRowNames[6] = { L"名称", L"类型", L"目标", L"起始位置", L"参数", L"说明" };
+static const wchar_t* kRowNames[7] = { L"名称", L"类型", L"目标", L"起始位置", L"参数", L"说明", L"来源" };
 
 static void PaintDetail(HWND hwnd, HDC hdc) {
     RECT rc{}; GetClientRect(hwnd, &rc);
@@ -982,7 +1220,7 @@ static void PaintDetail(HWND hwnd, HDC hdc) {
 
         int labelW = Sc(70);
         int top = Sc(54), rowH = Sc(38);
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 7; ++i) {
             int y = top + i * rowH;
             DrawString1(g, kRowNames[i],
                         RectF((REAL)Sc(22), (REAL)y, (REAL)labelW, (REAL)rowH), g_fDlgLabel, kFaint);
@@ -1103,7 +1341,7 @@ static void ShowDetail(HWND owner, int idx) {
     g_det.pressed = false;
     g_det.dragging = false;
 
-    int W = Sc(620), H = Sc(54 + 6 * 38 + 62);
+    int W = Sc(620), H = Sc(54 + 7 * 38 + 62);
     RECT orc{}; GetWindowRect(owner, &orc);
     int x = orc.left + ((orc.right - orc.left) - W) / 2;
     int y = orc.top + ((orc.bottom - orc.top) - H) / 2;
@@ -1141,6 +1379,7 @@ static void ShowItemMenu(int idx, POINT pt) {
     AppendMenuW(m, MF_STRING, 2, L"打开文件所在位置(&F)");
     AppendMenuW(m, MF_STRING, 3, L"详细信息(&I)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 6, L"重新定位…(&L)");
     AppendMenuW(m, MF_STRING, 4, L"从列表中移除(&R)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 5, L"属性(&P)");
@@ -1161,6 +1400,7 @@ static void ShowItemMenu(int idx, POINT pt) {
         if (MessageBoxW(g_hwnd, (L"从列表中移除「" + nm + L"」？\r\n\r\n（只从这个启动器的列表移除，不会删除原文件）").c_str(),
                         KTITLE, MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
             return;
+        if (g_items[idx].owned && !g_items[idx].file.empty()) DeleteFileW(g_items[idx].file.c_str());
         if (g_items[idx].bmp) delete g_items[idx].bmp;
         g_items.erase(g_items.begin() + idx);
         SaveData();
@@ -1169,6 +1409,7 @@ static void ShowItemMenu(int idx, POINT pt) {
         break;
     }
     case 5: ShowProperties(idx); break;
+    case 6: RelocateEntry(idx); break;
     }
 }
 
@@ -1528,6 +1769,29 @@ static void DoShot(const wstring& out, int hover) {
 }
 
 // ---------------------------------------------------------------- 入口 --
+// 供自检/脚本使用：为任意程序创建一个 .lnk
+// 用法：--mklink=<目标程序>[|<输出 .lnk 路径>]
+static bool MakeLink(const wstring& target, const wstring& outLnk) {
+    if (!FileExists(target)) return false;
+    IShellLinkW* psl = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_IShellLinkW, (void**)&psl)))
+        return false;
+    psl->SetPath(target.c_str());
+    psl->SetWorkingDirectory(DirOf(target).c_str());
+    psl->SetDescription(L"应用启动器 创建");
+    wstring icon = target + L",0";
+    psl->SetIconLocation(icon.c_str(), 0);
+    IPersistFile* ppf = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, (void**)&ppf))) {
+        ok = SUCCEEDED(ppf->Save(outLnk.c_str(), TRUE));
+        ppf->Release();
+    }
+    psl->Release();
+    return ok;
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     g_hInst = hInst;
     {
@@ -1550,6 +1814,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     wstring shotPath;
+    wstring mklinkArg;
     int hoverIdx = -1;
     bool dump = false;
     if (argv) {
@@ -1561,6 +1826,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             else if (a.rfind(L"--detail=", 0) == 0) g_testDetail = _wtoi(a.c_str() + 9);
             else if (a.rfind(L"--launch=", 0) == 0) g_testLaunch = _wtoi(a.c_str() + 9);
             else if (a.rfind(L"--hover=", 0) == 0) hoverIdx = _wtoi(a.c_str() + 8);
+            else if (a.rfind(L"--mklink=", 0) == 0) mklinkArg = a.substr(9);
         }
         LocalFree(argv);
     }
@@ -1577,9 +1843,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             fwprintf(f, L"exe=%ls\r\ndir=%ls\r\ncount=%d\r\n\r\n", g_exePath.c_str(), g_exeDir.c_str(),
                      (int)g_items.size());
             for (auto& e : g_items) {
-                fwprintf(f, L"[%ls]\r\n  file=%ls\r\n  target=%ls\r\n  workdir=%ls\r\n  args=%ls\r\n  icon=%ls\r\n  desc=%ls\r\n",
+                fwprintf(f, L"[%ls]\r\n  file=%ls\r\n  target=%ls\r\n  workdir=%ls\r\n  args=%ls\r\n  icon=%ls\r\n  desc=%ls\r\n  sourceExists=%d  targetExists=%d  canLaunch=%d  runAs=%d\r\n",
                          e.name.c_str(), e.file.c_str(), e.target.c_str(), e.workdir.c_str(),
-                         e.args.c_str(), e.iconloc.c_str(), e.desc.c_str());
+                         e.args.c_str(), e.iconloc.c_str(), e.desc.c_str(),
+                         FileExists(e.file) ? 1 : 0, (!e.target.empty() && FileExists(e.target)) ? 1 : 0,
+                         EntryCanLaunch(e) ? 1 : 0, e.runAs ? 1 : 0);
             }
             fclose(f);
         }
@@ -1587,6 +1855,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
     if (!shotPath.empty()) {
         DoShot(shotPath, hoverIdx);
+        return 0;
+    }
+    if (!mklinkArg.empty()) {
+        wstring spec = mklinkArg;
+        wstring tgt = spec, out = spec;
+        size_t bar = spec.find(L'|');
+        if (bar != wstring::npos) { tgt = spec.substr(0, bar); out = spec.substr(bar + 1); }
+        else out = spec + L".lnk";
+        if (!MakeLink(tgt, out)) { fwprintf(stderr, L"mklink failed\n"); return 1; }
+        wprintf(L"created: %ls\n", out.c_str());
         return 0;
     }
 
