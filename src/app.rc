@@ -1,0 +1,35 @@
+// 资源脚本按 UTF-8 解析（含中文版本信息），避免 windres 按 ANSI 代码页误解码
+#pragma code_page(65001)
+
+#include <windows.h>
+
+IDI_MAIN ICON "app.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,0,0,0
+ PRODUCTVERSION 1,0,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "Portable Tools"
+            VALUE "FileDescription", "应用启动器 - 便携式快捷方式启动器"
+            VALUE "FileVersion", "1.0.0.0"
+            VALUE "InternalName", "AppLauncher"
+            VALUE "LegalCopyright", "Free to use"
+            VALUE "OriginalFilename", "应用启动器.exe"
+            VALUE "ProductName", "应用启动器"
+            VALUE "ProductVersion", "1.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

@@ -1,0 +1,1647 @@
+// ============================================================================
+//  应用启动器 - 便携式快捷方式启动器 (单文件，免安装，不写注册表)
+//  原生 Win32 + GDI+，静态链接，无运行库依赖
+// ============================================================================
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#define _WIN32_WINNT 0x0601
+
+#include <windows.h>
+#include <windowsx.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <shlwapi.h>
+#include <commdlg.h>
+#include <dwmapi.h>
+#include <gdiplus.h>
+#include <string>
+#include <vector>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cwchar>
+
+using namespace Gdiplus;
+using std::wstring;
+using std::vector;
+
+// ---------------------------------------------------------------- 全局常量 --
+static const wchar_t* KWND       = L"AppLauncherMainWnd";
+static const wchar_t* KWND_DETAIL= L"AppLauncherDetailWnd";
+static const wchar_t* KDATA      = L"启动器列表.txt";
+static const wchar_t* KSHORTCUT  = L"应用启动器.lnk";
+static const wchar_t* KTITLE     = L"应用启动器";
+
+static HINSTANCE g_hInst = nullptr;
+static HWND      g_hwnd  = nullptr;
+
+static wstring g_exePath, g_exeDir, g_dataPath;
+static int     g_dpi = 96;
+static bool    g_sortByName = true;
+static bool    g_quitting = false;
+
+// 自检/截图用
+static wstring g_winShotPath;
+static int     g_testDetail = -1;
+static int     g_testLaunch = -1;
+static bool    g_captureDetail = false;
+static void CaptureWindowTo(HWND h, const wstring& path);
+
+static inline float S()  { return g_dpi / 96.0f; }
+static inline int   Sc(double v) { return (int)lround(v * g_dpi / 96.0); }
+static inline Color C(BYTE r, BYTE g, BYTE b, BYTE a = 255) { return Color(a, r, g, b); }
+
+// 主题色
+static const Color kBg        = C(237, 240, 246);
+static const Color kCard      = C(255, 255, 255);
+static const Color kCardHover = C(238, 245, 255);
+static const Color kCardPress = C(230, 239, 255);
+static const Color kBorder    = C(227, 231, 240);
+static const Color kBorderHov = C(163, 196, 255);
+static const Color kAccent    = C(46, 106, 235);
+static const Color kAccentHov = C(68, 125, 244);
+static const Color kAccentPrs = C(36, 88, 205);
+static const Color kTitle     = C(28, 32, 40);
+static const Color kText      = C(42, 47, 58);
+static const Color kMuted     = C(125, 133, 146);
+static const Color kFaint     = C(158, 165, 176);
+static const Color kLine      = C(235, 237, 243);
+
+// 窗口内控件 ID
+enum { HT_NONE = 0, HT_CARD = 1000, HT_IMPORT = 2001, HT_MIN = 2002, HT_CLOSE = 2003 };
+
+// ---------------------------------------------------------------- 数据结构 --
+struct Entry {
+    wstring file;      // 快捷方式 (.lnk/.url/.exe) 全路径
+    wstring name;      // 显示名（与资源管理器一致：去掉 .lnk）
+    wstring target;    // 真实目标路径
+    wstring args;      // 命令行参数
+    wstring workdir;   // 起始位置
+    wstring desc;      // 说明
+    wstring iconloc;   // 图标位置
+    bool    isLink = false;
+    Bitmap* bmp = nullptr;
+};
+
+static vector<Entry> g_items;
+
+// 布局与交互状态
+struct Ui {
+    int W = 520, H = 400;
+    int headerH = 56, footerH = 30, padX = 18, padTop = 10;
+    int cardW = 104, cardH = 104, gapX = 10, gapY = 10;
+    int cols = 3, rows = 1, gridTop = 0, gridLeft = 0;
+    int contentH = 0, scrollY = 0, maxScroll = 0;
+    int hoverCard = -1, pressCard = -1;
+    int hoverBtn = 0;          // HT_IMPORT / HT_MIN / HT_CLOSE
+    int pressBtn = 0;
+    bool dragging = false;
+    POINT dragStart{};
+    RECT  dragRect{};
+    RectF rImport, rMin, rClose;
+} g_ui;
+
+// 字体
+static FontFamily* g_fam = nullptr;
+static Font *g_fTitle=nullptr, *g_fSub=nullptr, *g_fName=nullptr, *g_fBtn=nullptr,
+            *g_fFoot=nullptr, *g_fEmpty=nullptr, *g_fEmpty2=nullptr,
+            *g_fDlgTitle=nullptr, *g_fDlgLabel=nullptr, *g_fDlgVal=nullptr;
+
+// ---------------------------------------------------------------- 路径工具 --
+static wstring DirOf(const wstring& p) {
+    size_t i = p.find_last_of(L"\\/");
+    return (i == wstring::npos) ? wstring() : p.substr(0, i);
+}
+static wstring ExtOf(const wstring& p) {
+    size_t d = p.find_last_of(L'\\'); size_t i = p.find_last_of(L'.');
+    if (i == wstring::npos || (d != wstring::npos && i < d)) return L"";
+    return p.substr(i);
+}
+static wstring BaseNoExt(const wstring& p) {
+    size_t d = p.find_last_of(L'\\');
+    wstring fn = (d == wstring::npos) ? p : p.substr(d + 1);
+    size_t i = fn.find_last_of(L'.');
+    if (i != wstring::npos && i > 0) fn = fn.substr(0, i);
+    return fn;
+}
+static bool FileExists(const wstring& p) {
+    DWORD a = GetFileAttributesW(p.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+static wstring DisplayName(const wstring& path) {
+    wstring n = BaseNoExt(path);
+    if (n.size() > 4 && _wcsicmp(n.c_str() + n.size() - 4, L".exe") == 0) n.resize(n.size() - 4);
+    if (n.empty()) n = path;
+    return n;
+}
+
+static wstring ExpandEnv(const wstring& s) {
+    if (s.find(L'%') == wstring::npos) return s;
+    wchar_t buf[32768];
+    DWORD n = ExpandEnvironmentStringsW(s.c_str(), buf, 32768);
+    return (n > 0 && n < 32768) ? wstring(buf) : s;
+}
+
+// ------------------------------------------------------------ 文本文件读写 --
+static bool ReadTextFile(const wstring& path, wstring& out) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{}; GetFileSizeEx(h, &sz);
+    if (sz.QuadPart > 16 * 1024 * 1024) { CloseHandle(h); return false; }
+    std::string data((size_t)sz.QuadPart, '\0');
+    DWORD read = 0;
+    if (!data.empty()) ReadFile(h, &data[0], (DWORD)data.size(), &read, nullptr);
+    CloseHandle(h);
+    data.resize(read);
+    size_t off = 0;
+    if (data.size() >= 3 && (unsigned char)data[0] == 0xEF && (unsigned char)data[1] == 0xBB && (unsigned char)data[2] == 0xBF) off = 3;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, data.data() + off, (int)(data.size() - off), nullptr, 0);
+    std::wstring w(wlen, L'\0');
+    if (wlen > 0) MultiByteToWideChar(CP_UTF8, 0, data.data() + off, (int)(data.size() - off), &w[0], wlen);
+    out = w;
+    return true;
+}
+
+static bool WriteTextFile(const wstring& path, const wstring& text) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0, nullptr, nullptr);
+    std::string data;
+    data.reserve(n + 3);
+    data += "\xEF\xBB\xBF";
+    if (n > 0) {
+        data.resize((size_t)n + 3);
+        WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), &data[3], n, nullptr, nullptr);
+    }
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD wr = 0;
+    WriteFile(h, data.data(), (DWORD)data.size(), &wr, nullptr);
+    CloseHandle(h);
+    return true;
+}
+
+// ------------------------------------------------------- 快捷方式属性解析 --
+static bool ResolveLink(Entry& e) {
+    IShellLinkW* psl = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_IShellLinkW, (void**)&psl)))
+        return false;
+
+    bool ok = false;
+    IPersistFile* ppf = nullptr;
+    if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, (void**)&ppf))) {
+        if (SUCCEEDED(ppf->Load(e.file.c_str(), STGM_READ | STGM_SHARE_DENY_WRITE))) {
+            wchar_t buf[MAX_PATH * 2 + 8];
+            WIN32_FIND_DATAW fd{};
+            buf[0] = 0;
+            if (SUCCEEDED(psl->GetPath(buf, MAX_PATH * 2, &fd, SLGP_UNCPRIORITY)) && buf[0])
+                e.target = ExpandEnv(buf);
+            if (e.target.empty()) {
+                buf[0] = 0;
+                if (SUCCEEDED(psl->GetPath(buf, MAX_PATH * 2, &fd, SLGP_RAWPATH)) && buf[0])
+                    e.target = ExpandEnv(buf);
+            }
+            buf[0] = 0;
+            if (SUCCEEDED(psl->GetArguments(buf, MAX_PATH * 2))) e.args = buf;
+            buf[0] = 0;
+            if (SUCCEEDED(psl->GetWorkingDirectory(buf, MAX_PATH * 2))) e.workdir = ExpandEnv(buf);
+            buf[0] = 0;
+            if (SUCCEEDED(psl->GetDescription(buf, MAX_PATH * 2))) e.desc = buf;
+            buf[0] = 0;
+            int iconIdx = 0;
+            if (SUCCEEDED(psl->GetIconLocation(buf, MAX_PATH * 2, &iconIdx)) && buf[0])
+                e.iconloc = ExpandEnv(buf);
+            ok = true;
+        }
+        ppf->Release();
+    }
+    psl->Release();
+    return ok;
+}
+
+// ------------------------------------------------------------ 图标 -> 位图 --
+static Bitmap* IconToBitmap(HICON hIcon, int outSize) {
+    ICONINFO ii{};
+    if (!GetIconInfo(hIcon, &ii)) return nullptr;
+    if (!ii.hbmColor) {
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        return nullptr;
+    }
+    BITMAP bm{};
+    GetObject(ii.hbmColor, sizeof(bm), &bm);
+    int w = bm.bmWidth, h = bm.bmHeight;
+    if (w <= 0 || h <= 0) {
+        DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
+        return nullptr;
+    }
+
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    vector<BYTE> px((size_t)w * h * 4, 0);
+    HDC hdc = GetDC(nullptr);
+    int lines = GetDIBits(hdc, ii.hbmColor, 0, h, px.data(), &bi, DIB_RGB_COLORS);
+    ReleaseDC(nullptr, hdc);
+    if (lines <= 0) {
+        DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
+        return nullptr;
+    }
+    DeleteObject(ii.hbmColor);
+    DeleteObject(ii.hbmMask);
+
+    bool hasAlpha = false;
+    for (size_t i = 3; i < px.size(); i += 4) if (px[i]) { hasAlpha = true; break; }
+    if (!hasAlpha) for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;
+
+    Bitmap* src = new Bitmap(w, h, PixelFormat32bppARGB);
+    {
+        Rect r(0, 0, w, h);
+        BitmapData bd{};
+        if (src->LockBits(&r, ImageLockModeWrite, PixelFormat32bppARGB, &bd) == Ok) {
+            for (int y = 0; y < h; ++y)
+                memcpy((BYTE*)bd.Scan0 + (size_t)y * bd.Stride, px.data() + (size_t)y * w * 4, (size_t)w * 4);
+            src->UnlockBits(&bd);
+        }
+    }
+    if (outSize <= 0 || (outSize == w && outSize == h)) return src;
+
+    Bitmap* dst = new Bitmap(outSize, outSize, PixelFormat32bppARGB);
+    {
+        Graphics g(dst);
+        g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+        g.SetSmoothingMode(SmoothingModeHighQuality);
+        g.DrawImage(src, 0, 0, outSize, outSize);
+    }
+    delete src;
+    return dst;
+}
+
+static void LoadEntryIcon(Entry& e) {
+    HICON hi = nullptr;
+
+    // 1) 快捷方式指定的图标
+    if (!e.iconloc.empty()) {
+        wstring p = e.iconloc;
+        int idx = 0;
+        size_t comma = p.rfind(L',');
+        if (comma != wstring::npos) {
+            idx = _wtoi(p.c_str() + comma + 1);
+            p = p.substr(0, comma);
+        }
+        if (!p.empty()) {
+            HICON lg = nullptr;
+            UINT n = ExtractIconExW(p.c_str(), idx, &lg, nullptr, 1);
+            if (n > 0 && lg) hi = lg;
+        }
+    }
+    // 2) 目标程序自带的图标
+    if (!hi && !e.target.empty() && GetFileAttributesW(e.target.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        SHFILEINFOW sfi{};
+        if (SHGetFileInfoW(e.target.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON))
+            hi = sfi.hIcon;
+    }
+    // 3) 外壳图标兜底
+    if (!hi) {
+        SHFILEINFOW sfi{};
+        if (SHGetFileInfoW(e.file.c_str(), 0, &sfi, sizeof(sfi),
+                           SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES))
+            hi = sfi.hIcon;
+        if (!hi && SHGetFileInfoW(e.file.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON))
+            hi = sfi.hIcon;
+    }
+    if (hi) {
+        e.bmp = IconToBitmap(hi, Sc(46));
+        DestroyIcon(hi);
+    }
+}
+
+// ---------------------------------------------------------------- 数据管理 --
+static void SortItems() {
+    if (!g_sortByName) return;
+    std::stable_sort(g_items.begin(), g_items.end(), [](const Entry& a, const Entry& b) {
+        return StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0;
+    });
+}
+
+static bool IsSelfTarget(const wstring& target) {
+    if (target.empty()) return false;
+    return _wcsicmp(target.c_str(), g_exePath.c_str()) == 0;
+}
+
+static bool BuildEntryFromPath(const wstring& path, Entry& e) {
+    if (!FileExists(path)) return false;
+    e.file = path;
+    wstring ext = ExtOf(path);
+    if (_wcsicmp(ext.c_str(), L".lnk") == 0) {
+        e.isLink = true;
+        ResolveLink(e);
+        if (IsSelfTarget(e.target)) return false;   // 不收录指向自己的快捷方式
+    } else {
+        e.target = path;
+        e.workdir = DirOf(path);
+    }
+    e.name = DisplayName(path);
+    return true;
+}
+
+static void SaveData() {
+    wstring out;
+    out += L"# 应用启动器 · 列表文件\r\n";
+    out += L"# 每行一个快捷方式/程序路径，可手动编辑；顺序即显示顺序\r\n";
+    out += g_sortByName ? L"# sort=name\r\n" : L"# sort=added\r\n";
+    for (size_t i = 0; i < g_items.size(); ++i) {
+        wstring f = g_items[i].file;
+        wstring d = DirOf(f);
+        if (!d.empty() && _wcsicmp(d.c_str(), g_exeDir.c_str()) == 0) f = f.substr(d.size() + 1);
+        out += f;
+        out += L"\r\n";
+    }
+    WriteTextFile(g_dataPath, out);
+}
+
+static void RefreshIcons() {
+    for (auto& e : g_items) {
+        if (e.bmp) { delete e.bmp; e.bmp = nullptr; }
+        LoadEntryIcon(e);
+    }
+}
+
+static void Layout(bool center);
+
+static bool AddPaths(const vector<wstring>& paths, bool silent) {
+    int added = 0;
+    for (const auto& p : paths) {
+        bool dup = false;
+        for (const auto& e : g_items)
+            if (_wcsicmp(e.file.c_str(), p.c_str()) == 0) { dup = true; break; }
+        if (dup) continue;
+        Entry e;
+        if (!BuildEntryFromPath(p, e)) continue;
+        g_items.push_back(e);
+        ++added;
+    }
+    if (added > 0) {
+        SortItems();
+        RefreshIcons();
+        Layout(false);
+        SaveData();
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+    } else if (!silent) {
+        MessageBoxW(g_hwnd, L"所选文件已在列表中，或不是有效的快捷方式。",
+                    KTITLE, MB_OK | MB_ICONINFORMATION);
+    }
+    return added > 0;
+}
+
+static void ScanExeFolder() {
+    vector<wstring> found;
+    const wchar_t* pats[] = { L"\\*.lnk", L"\\*.url" };
+    for (const wchar_t* pat : pats) {
+        wstring search = g_exeDir + pat;
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW(search.c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            wstring full = g_exeDir + L"\\" + fd.cFileName;
+            if (_wcsicmp(fd.cFileName, KSHORTCUT) == 0) continue;
+            found.push_back(full);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    AddPaths(found, true);
+}
+
+static void LoadData() {
+    wstring txt;
+    if (!ReadTextFile(g_dataPath, txt)) {
+        ScanExeFolder();
+        SaveData();
+        return;
+    }
+    size_t pos = 0;
+    vector<wstring> paths;
+    while (pos <= txt.size()) {
+        size_t nl = txt.find(L'\n', pos);
+        wstring line = (nl == wstring::npos) ? txt.substr(pos) : txt.substr(pos, nl - pos);
+        pos = (nl == wstring::npos) ? txt.size() + 1 : nl + 1;
+        while (!line.empty() && (line.back() == L'\r' || line.back() == L'\n' || line.back() == L' ')) line.pop_back();
+        while (!line.empty() && line.front() == L' ') line.erase(line.begin());
+        if (line.empty()) continue;
+        if (line[0] == L'#') {
+            if (line.find(L"sort=added") != wstring::npos) g_sortByName = false;
+            continue;
+        }
+        paths.push_back(line);
+    }
+    for (const auto& raw : paths) {
+        wstring p = raw;
+        if (p.size() > 2 && p[1] != L':' && p.find(L'\\') == wstring::npos)
+            p = g_exeDir + L"\\" + p;   // 相对本目录的文件名
+        bool dup = false;
+        for (const auto& e : g_items)
+            if (_wcsicmp(e.file.c_str(), p.c_str()) == 0) { dup = true; break; }
+        if (dup) continue;
+        Entry e;
+        e.file = p;
+        wstring ext = ExtOf(p);
+        if (FileExists(p)) {
+            if (_wcsicmp(ext.c_str(), L".lnk") == 0) { e.isLink = true; ResolveLink(e); }
+            else { e.target = p; e.workdir = DirOf(p); }
+        }
+        e.name = DisplayName(p);
+        if (IsSelfTarget(e.target)) continue;
+        g_items.push_back(e);
+    }
+    SortItems();
+    RefreshIcons();
+}
+
+// ------------------------------------------------------------ 生成主快捷方式 --
+static void EnsureSelfShortcut() {
+    wstring lnk = g_exeDir + L"\\" + KSHORTCUT;
+    if (FileExists(lnk)) return;
+    IShellLinkW* psl = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_IShellLinkW, (void**)&psl)))
+        return;
+    psl->SetPath(g_exePath.c_str());
+    psl->SetWorkingDirectory(g_exeDir.c_str());
+    psl->SetDescription(L"便携式快捷方式启动器");
+    wstring icon = g_exePath + L",0";
+    psl->SetIconLocation(icon.c_str(), 0);
+    IPersistFile* ppf = nullptr;
+    if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, (void**)&ppf))) {
+        ppf->Save(lnk.c_str(), TRUE);
+        ppf->Release();
+    }
+    psl->Release();
+}
+
+// ---------------------------------------------------------------- 字体准备 --
+static void BuildFonts() {
+    if (g_fam) { delete g_fam; g_fam = nullptr; }
+    g_fam = new FontFamily(L"Microsoft YaHei UI");
+    if (!g_fam->IsAvailable()) {
+        delete g_fam;
+        g_fam = new FontFamily(L"Microsoft YaHei");
+        if (!g_fam->IsAvailable()) {
+            delete g_fam;
+            g_fam = new FontFamily(L"Segoe UI");
+        }
+    }
+    auto mk = [](Font*& f, double px, int style) {
+        if (f) { delete f; f = nullptr; }
+        f = new Font(g_fam, (REAL)(px * S()), style, UnitPixel);
+    };
+    mk(g_fTitle,     19.0, FontStyleRegular);
+    mk(g_fSub,       11.5, FontStyleRegular);
+    mk(g_fName,      12.0, FontStyleRegular);
+    mk(g_fBtn,       12.0, FontStyleRegular);
+    mk(g_fFoot,      11.0, FontStyleRegular);
+    mk(g_fEmpty,     14.5, FontStyleRegular);
+    mk(g_fEmpty2,    11.5, FontStyleRegular);
+    mk(g_fDlgTitle,  15.0, FontStyleRegular);
+    mk(g_fDlgLabel,  11.5, FontStyleRegular);
+    mk(g_fDlgVal,    12.0, FontStyleRegular);
+}
+
+// ---------------------------------------------------------------- 布局计算 --
+static void Layout(bool center) {
+    int n = (int)g_items.size();
+    int cardW = Sc(106), cardH = Sc(106), gapX = Sc(10), gapY = Sc(10);
+    int padX = Sc(18), padTop = Sc(10), headerH = Sc(56), footerH = Sc(30);
+
+    int cols;
+    if (n <= 0) cols = 3;
+    else {
+        cols = (int)ceil(sqrt((double)n));
+        if (cols < 3) cols = 3;
+        if (cols > 7) cols = 7;
+    }
+    int rows = (n > 0) ? (n + cols - 1) / cols : 1;
+
+    int gridW = cols * cardW + (cols - 1) * gapX;
+    int minW = Sc(470);
+    int W = std::max(minW, gridW + 2 * padX);
+    int gridH = rows * cardH + (rows - 1) * gapY;
+    int H = headerH + padTop + gridH + padTop + footerH;
+
+    RECT wa{ 0, 0, 1920, 1080 };
+    HMONITOR mon = MonitorFromWindow(g_hwnd ? g_hwnd : GetForegroundWindow(), MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{ sizeof(mi) };
+    if (GetMonitorInfoW(mon, &mi)) wa = mi.rcWork;
+    int maxH = (int)((wa.bottom - wa.top) * 0.88);
+    int maxW = (int)((wa.right - wa.left) * 0.94);
+    if (W > maxW) W = maxW;
+    if (H > maxH) H = maxH;
+
+    g_ui.W = W; g_ui.H = H;
+    g_ui.headerH = headerH; g_ui.footerH = footerH;
+    g_ui.padX = padX; g_ui.padTop = padTop;
+    g_ui.cardW = cardW; g_ui.cardH = cardH;
+    g_ui.gapX = gapX; g_ui.gapY = gapY;
+    g_ui.cols = cols; g_ui.rows = rows;
+    g_ui.gridLeft = (W - gridW) / 2;
+    if (g_ui.gridLeft < padX) g_ui.gridLeft = padX;
+    g_ui.gridTop = headerH + padTop;
+    g_ui.contentH = gridH + 2 * padTop;
+
+    int viewport = H - headerH - footerH;
+    g_ui.maxScroll = std::max(0, g_ui.contentH - viewport);
+    if (g_ui.scrollY > g_ui.maxScroll) g_ui.scrollY = g_ui.maxScroll;
+    if (g_ui.scrollY < 0) g_ui.scrollY = 0;
+
+    // 头部按钮位置
+    float bw = Sc(84), bh = Sc(28), gap = Sc(4);
+    float closeW = Sc(30);
+    g_ui.rClose = RectF((REAL)(W - padX - closeW), (REAL)Sc(14), (REAL)closeW, (REAL)bh);
+    g_ui.rMin   = RectF((REAL)(W - padX - closeW - gap - closeW), (REAL)Sc(14), (REAL)closeW, (REAL)bh);
+    g_ui.rImport= RectF((REAL)(W - padX - closeW * 2 - gap * 2 - Sc(8) - bw), (REAL)Sc(14), (REAL)bw, (REAL)bh);
+
+    if (g_hwnd) {
+        int x = 0, y = 0;
+        if (center) {
+            x = wa.left + ((wa.right - wa.left) - W) / 2;
+            y = wa.top + ((wa.bottom - wa.top) - H) / 2 - Sc(20);
+            if (y < wa.top) y = wa.top;
+        } else {
+            RECT r{}; GetWindowRect(g_hwnd, &r);
+            x = r.left; y = r.top;
+        }
+        SetWindowPos(g_hwnd, nullptr, x, y, W, H, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+// ---------------------------------------------------------------- 绘制工具 --
+static void AddRound(GraphicsPath& p, const RectF& r, float rad) {
+    float d = rad * 2;
+    if (d > r.Width) d = r.Width;
+    if (d > r.Height) d = r.Height;
+    p.AddArc(r.X, r.Y, d, d, 180, 90);
+    p.AddArc(r.X + r.Width - d, r.Y, d, d, 270, 90);
+    p.AddArc(r.X + r.Width - d, r.Y + r.Height - d, d, d, 0, 90);
+    p.AddArc(r.X, r.Y + r.Height - d, d, d, 90, 90);
+    p.CloseFigure();
+}
+
+static void FillRound(Graphics& g, const RectF& r, float rad, const Color& c) {
+    GraphicsPath p; AddRound(p, r, rad);
+    SolidBrush b(c);
+    g.FillPath(&b, &p);
+}
+
+static void StrokeRound(Graphics& g, const RectF& r, float rad, const Color& c, float w = 1.0f) {
+    RectF rr(r.X + 0.5f, r.Y + 0.5f, r.Width - 1.0f, r.Height - 1.0f);
+    GraphicsPath p; AddRound(p, rr, rad);
+    Pen pen(c, w);
+    g.DrawPath(&pen, &p);
+}
+
+static void DrawString1(Graphics& g, const wstring& s, const RectF& r, Font* f,
+                        const Color& c, StringAlignment al = StringAlignmentNear,
+                        bool ellipsis = true) {
+    StringFormat sf;
+    sf.SetAlignment(al);
+    sf.SetLineAlignment(StringAlignmentCenter);
+    sf.SetFormatFlags(StringFormatFlagsNoWrap);
+    if (ellipsis) sf.SetTrimming(StringTrimmingEllipsisCharacter);
+    SolidBrush b(c);
+    g.DrawString(s.c_str(), (INT)s.size(), f, r, &sf, &b);
+}
+
+static void DrawBtn(Graphics& g, const RectF& r, const wstring& text, bool accent, bool hover, bool press) {
+    float rad = Sc(8);
+    if (accent) {
+        Color c = press ? kAccentPrs : (hover ? kAccentHov : kAccent);
+        FillRound(g, r, rad, c);
+        SolidBrush b(C(255, 255, 255));
+        StringFormat sf;
+        sf.SetAlignment(StringAlignmentCenter);
+        sf.SetLineAlignment(StringAlignmentCenter);
+        sf.SetFormatFlags(StringFormatFlagsNoWrap);
+        g.DrawString(text.c_str(), (INT)text.size(), g_fBtn, r, &sf, &b);
+    } else {
+        if (hover || press) FillRound(g, r, rad, press ? C(226, 230, 238) : C(235, 238, 244));
+        SolidBrush b(C(70, 78, 92));
+        StringFormat sf;
+        sf.SetAlignment(StringAlignmentCenter);
+        sf.SetLineAlignment(StringAlignmentCenter);
+        sf.SetFormatFlags(StringFormatFlagsNoWrap);
+        g.DrawString(text.c_str(), (INT)text.size(), g_fBtn, r, &sf, &b);
+    }
+}
+
+static void DrawMinGlyph(Graphics& g, const RectF& r, bool hover) {
+    float rad = Sc(8);
+    if (hover) FillRound(g, r, rad, C(235, 238, 244));
+    Pen pen(C(80, 88, 102), 1.2f * S());
+    float w = Sc(10);
+    float cy = r.Y + r.Height / 2;
+    g.DrawLine(&pen, (REAL)(r.X + (r.Width - w) / 2), (REAL)cy, (REAL)(r.X + (r.Width + w) / 2), (REAL)cy);
+}
+
+static void DrawCloseGlyph(Graphics& g, const RectF& r, bool hover) {
+    float rad = Sc(8);
+    if (hover) FillRound(g, r, rad, C(238, 90, 84));
+    Pen pen(hover ? C(255, 255, 255) : C(80, 88, 102), 1.2f * S());
+    float w = Sc(9);
+    float cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
+    g.DrawLine(&pen, (REAL)(cx - w / 2), (REAL)(cy - w / 2), (REAL)(cx + w / 2), (REAL)(cy + w / 2));
+    g.DrawLine(&pen, (REAL)(cx + w / 2), (REAL)(cy - w / 2), (REAL)(cx - w / 2), (REAL)(cy + w / 2));
+}
+
+static void DrawPlusGlyph(Graphics& g, RectF r, const Color& c) {
+    Pen pen(c, 1.5f * S());
+    pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound);
+    float cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2, w = Sc(5);
+    g.DrawLine(&pen, (REAL)(cx - w), (REAL)cy, (REAL)(cx + w), (REAL)cy);
+    g.DrawLine(&pen, (REAL)cx, (REAL)(cy - w), (REAL)cx, (REAL)(cy + w));
+}
+
+// ---------------------------------------------------------------- 内容绘制 --
+static void DrawCard(Graphics& g, int i, const RectF& r) {
+    Entry& e = g_items[i];
+    bool hov = (g_ui.hoverCard == i);
+    bool prs = (g_ui.pressCard == i);
+    bool alive = FileExists(e.file);
+
+    Color fill = prs ? kCardPress : (hov ? kCardHover : kCard);
+    Color border = (hov || prs) ? kBorderHov : kBorder;
+    FillRound(g, r, Sc(10), fill);
+    StrokeRound(g, r, Sc(10), border);
+
+    float iconS = (float)Sc(46);
+    float ix = r.X + (r.Width - iconS) / 2;
+    float iy = r.Y + Sc(13);
+    if (e.bmp) g.DrawImage(e.bmp, RectF(ix, iy, iconS, iconS));
+
+    RectF tr(r.X + Sc(7), iy + iconS + Sc(7), r.Width - Sc(14), Sc(31));
+    StringFormat sf;
+    sf.SetAlignment(StringAlignmentCenter);
+    sf.SetLineAlignment(StringAlignmentNear);
+    sf.SetTrimming(StringTrimmingEllipsisCharacter);
+    sf.SetFormatFlags(StringFormatFlagsLineLimit);
+    SolidBrush b(alive ? (hov ? C(20, 60, 160) : kText) : kFaint);
+    g.DrawString(e.name.c_str(), (INT)e.name.size(), g_fName, tr, &sf, &b);
+}
+
+static void PaintContent(Graphics& g, int W, int H) {
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+    g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+    g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+
+    SolidBrush bg(kBg);
+    g.FillRectangle(&bg, 0, 0, W, H);
+    {
+        Pen edge(C(214, 220, 232), 1.0f);
+        g.DrawRectangle(&edge, RectF(0.5f, 0.5f, (REAL)(W - 1), (REAL)(H - 1)));
+    }
+
+    // ---- 顶部标题 ----
+    RectF rt((REAL)g_ui.padX, (REAL)Sc(11), (REAL)(W - g_ui.padX * 2 - Sc(200)), (REAL)Sc(24));
+    DrawString1(g, KTITLE, rt, g_fTitle, kTitle);
+
+    wchar_t sub[128];
+    swprintf(sub, 128, L"%d 个快捷方式", (int)g_items.size());
+    RectF rs((REAL)g_ui.padX, (REAL)Sc(33), (REAL)Sc(240), (REAL)Sc(16));
+    DrawString1(g, sub, rs, g_fSub, kMuted);
+
+    // ---- 导入按钮 ----
+    {
+        RectF rb = g_ui.rImport;
+        bool hv = (g_ui.hoverBtn == HT_IMPORT), pr = (g_ui.pressBtn == HT_IMPORT && hv);
+        float rad = Sc(8);
+        FillRound(g, rb, rad, pr ? kAccentPrs : (hv ? kAccentHov : kAccent));
+        RectF plus(rb.X + Sc(10), rb.Y, (REAL)Sc(16), rb.Height);
+        DrawPlusGlyph(g, plus, C(255, 255, 255));
+        RectF txt(rb.X + Sc(24), rb.Y, rb.Width - Sc(30), rb.Height);
+        DrawString1(g, L"导入", txt, g_fBtn, C(255, 255, 255));
+    }
+
+    DrawMinGlyph(g, g_ui.rMin, g_ui.hoverBtn == HT_MIN);
+    DrawCloseGlyph(g, g_ui.rClose, g_ui.hoverBtn == HT_CLOSE);
+
+    // ---- 分隔线 ----
+    {
+        Pen pen(kLine, 1.0f);
+        g.DrawLine(&pen, (REAL)0, (REAL)(g_ui.headerH - 1), (REAL)W, (REAL)(g_ui.headerH - 1));
+    }
+
+    // ---- 网格 ----
+    RectF gridClip(0, (REAL)g_ui.headerH, (REAL)W, (REAL)(H - g_ui.headerH - g_ui.footerH));
+    g.SetClip(gridClip);
+
+    if (g_items.empty()) {
+        float cy = g_ui.headerH + (H - g_ui.headerH - g_ui.footerH) / 2.0f;
+        RectF r1(0, (REAL)(cy - Sc(26)), (REAL)W, (REAL)Sc(24));
+        DrawString1(g, L"这里还没有快捷方式", r1, g_fEmpty, kMuted, StringAlignmentCenter);
+        RectF r2(0, (REAL)(cy + Sc(2)), (REAL)W, (REAL)Sc(20));
+        DrawString1(g, L"点击右上角「导入」，或把 .lnk 文件拖进这个窗口", r2, g_fEmpty2, kFaint,
+                    StringAlignmentCenter);
+    } else {
+        for (int i = 0; i < (int)g_items.size(); ++i) {
+            int col = i % g_ui.cols, row = i / g_ui.cols;
+            float x = g_ui.gridLeft + col * (g_ui.cardW + g_ui.gapX);
+            float y = g_ui.gridTop + row * (g_ui.cardH + g_ui.gapY) - g_ui.scrollY;
+            if (y + g_ui.cardH < g_ui.headerH - 4 || y > H) continue;
+            DrawCard(g, i, RectF(x, y, (REAL)g_ui.cardW, (REAL)g_ui.cardH));
+        }
+    }
+    g.ResetClip();
+
+    // ---- 滚动条指示 ----
+    if (g_ui.maxScroll > 0) {
+        int viewport = H - g_ui.headerH - g_ui.footerH;
+        float trackTop = (float)g_ui.headerH + Sc(6);
+        float trackH = (float)viewport - Sc(12);
+        float thumbH = std::max((float)Sc(28), trackH * viewport / (float)g_ui.contentH);
+        float t = g_ui.maxScroll ? (float)g_ui.scrollY / (float)g_ui.maxScroll : 0.f;
+        float ty = trackTop + (trackH - thumbH) * t;
+        FillRound(g, RectF((REAL)(W - Sc(6)), (REAL)ty, (REAL)Sc(3), (REAL)thumbH), Sc(1.5f),
+                  C(190, 197, 210));
+    }
+
+    // ---- 底部状态栏 ----
+    {
+        Pen pen(kLine, 1.0f);
+        g.DrawLine(&pen, (REAL)0, (REAL)(H - g_ui.footerH), (REAL)W, (REAL)(H - g_ui.footerH));
+        wstring s;
+        Color col = kFaint;
+        if (g_ui.hoverCard >= 0 && g_ui.hoverCard < (int)g_items.size()) {
+            Entry& e = g_items[g_ui.hoverCard];
+            if (!FileExists(e.file)) { s = L"文件已不存在：" + e.file; col = C(200, 92, 84); }
+            else if (!e.target.empty()) s = L"目标：" + e.target;
+            else s = L"位置：" + e.file;
+        } else {
+            s = L"左键启动 · 右键菜单 · 可拖入 .lnk 添加";
+        }
+        RectF rf((REAL)g_ui.padX, (REAL)(H - g_ui.footerH), (REAL)(W - g_ui.padX * 2), (REAL)g_ui.footerH);
+        DrawString1(g, s, rf, g_fFoot, col);
+    }
+}
+
+// ---------------------------------------------------------------- 双缓冲绘制 --
+static void PaintAll(HDC hdc, const RECT& rc) {
+    int W = rc.right - rc.left, H = rc.bottom - rc.top;
+    if (W <= 0 || H <= 0) return;
+
+    HDC mem = CreateCompatibleDC(hdc);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = W;
+    bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP hb = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ old = SelectObject(mem, hb);
+    {
+        Graphics g(mem);
+        PaintContent(g, W, H);
+    }
+    BitBlt(hdc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(hb);
+    DeleteDC(mem);
+}
+
+// ---------------------------------------------------------------- 命中测试 --
+static bool InRect(const RectF& r, POINT p) {
+    return p.x >= r.X && p.y >= r.Y && p.x <= r.X + r.Width && p.y <= r.Y + r.Height;
+}
+
+static int HitCard(POINT p) {
+    if (g_items.empty()) return -1;
+    if (p.y < g_ui.gridTop - g_ui.scrollY || p.y > g_ui.H - g_ui.footerH) return -1;
+    int ly = p.y - g_ui.gridTop + g_ui.scrollY;
+    int lx = p.x - g_ui.gridLeft;
+    if (lx < 0 || ly < 0) return -1;
+    int col = lx / (g_ui.cardW + g_ui.gapX);
+    int row = ly / (g_ui.cardH + g_ui.gapY);
+    if (col >= g_ui.cols) return -1;
+    int ix = lx - col * (g_ui.cardW + g_ui.gapX);
+    int iy = ly - row * (g_ui.cardH + g_ui.gapY);
+    if (ix > g_ui.cardW || iy > g_ui.cardH) return -1;
+    int idx = row * g_ui.cols + col;
+    if (idx < 0 || idx >= (int)g_items.size()) return -1;
+    return idx;
+}
+
+static int HitButton(POINT p) {
+    if (InRect(g_ui.rImport, p)) return HT_IMPORT;
+    if (InRect(g_ui.rMin, p)) return HT_MIN;
+    if (InRect(g_ui.rClose, p)) return HT_CLOSE;
+    return HT_NONE;
+}
+
+static void UpdateHover(POINT p) {
+    int btn = HitButton(p);
+    int card = (btn == HT_NONE) ? HitCard(p) : -1;
+    if (btn != g_ui.hoverBtn || card != g_ui.hoverCard) {
+        g_ui.hoverBtn = btn;
+        g_ui.hoverCard = card;
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+    }
+}
+
+// ---------------------------------------------------------------- 动作实现 --
+static void LaunchEntry(int idx) {
+    if (idx < 0 || idx >= (int)g_items.size()) return;
+    Entry& e = g_items[idx];
+    if (!FileExists(e.file)) {
+        MessageBoxW(g_hwnd, (L"该快捷方式已不存在：\r\n" + e.file).c_str(), KTITLE,
+                    MB_OK | MB_ICONWARNING);
+        return;
+    }
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    sei.hwnd = g_hwnd;
+    sei.lpVerb = L"open";
+    sei.lpFile = e.file.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&sei)) {
+        wchar_t buf[1024];
+        swprintf(buf, 1024, L"无法启动「%s」。\r\n\r\n系统错误代码：%lu", e.name.c_str(), GetLastError());
+        MessageBoxW(g_hwnd, buf, KTITLE, MB_OK | MB_ICONERROR);
+        return;
+    }
+    // 启动成功 —— 本程序立即退出，不留后台进程
+    g_quitting = true;
+    DestroyWindow(g_hwnd);
+}
+
+static void OpenLocation(int idx) {
+    if (idx < 0 || idx >= (int)g_items.size()) return;
+    Entry& e = g_items[idx];
+    if (!e.target.empty() && FileExists(e.target)) {
+        wstring params = L"/select,\"" + e.target + L"\"";
+        ShellExecuteW(g_hwnd, L"open", L"explorer.exe", params.c_str(), nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    wstring dir = e.target.empty() ? DirOf(e.file) : DirOf(e.target);
+    if (dir.empty()) dir = g_exeDir;
+    ShellExecuteW(g_hwnd, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+static void ShowProperties(int idx) {
+    if (idx < 0 || idx >= (int)g_items.size()) return;
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_INVOKEIDLIST;
+    sei.hwnd = g_hwnd;
+    sei.lpVerb = L"properties";
+    sei.lpFile = g_items[idx].file.c_str();
+    sei.nShow = SW_SHOW;
+    ShellExecuteExW(&sei);
+}
+
+static void CopyText(HWND owner, const wstring& s) {
+    if (!OpenClipboard(owner)) return;
+    EmptyClipboard();
+    size_t bytes = (s.size() + 1) * sizeof(wchar_t);
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (h) {
+        void* p = GlobalLock(h);
+        if (p) { memcpy(p, s.c_str(), bytes); GlobalUnlock(h); SetClipboardData(CF_UNICODETEXT, h); }
+        else GlobalFree(h);
+    }
+    CloseClipboard();
+}
+
+// ---------------------------------------------------------------- 详细信息窗 --
+struct DetailState {
+    HWND hwnd = nullptr;
+    int  idx = -1;
+    int  hover = 0;
+    bool pressed = false;
+    RectF rCopy, rLocate, rClose, rCloseX;
+    POINT dragStart{};
+    bool dragging = false;
+    RECT dragRect{};
+} g_det;
+
+static wstring DetailValue(int idx, int row) {
+    if (idx < 0 || idx >= (int)g_items.size()) return L"";
+    Entry& e = g_items[idx];
+    switch (row) {
+    case 0: return e.name;
+    case 1:
+        if (e.isLink) return L"快捷方式 (.lnk)";
+        if (_wcsicmp(ExtOf(e.file).c_str(), L".url") == 0) return L"Internet 快捷方式 (.url)";
+        return L"应用程序 (.exe)";
+    case 2: return e.target.empty() ? L"（未解析到目标）" : e.target;
+    case 3: return e.workdir;
+    case 4: return e.args;
+    case 5: return e.desc;
+    }
+    return L"";
+}
+static const wchar_t* kRowNames[6] = { L"名称", L"类型", L"目标", L"起始位置", L"参数", L"说明" };
+
+static void PaintDetail(HWND hwnd, HDC hdc) {
+    RECT rc{}; GetClientRect(hwnd, &rc);
+    int W = rc.right, H = rc.bottom;
+    HDC mem = CreateCompatibleDC(hdc);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP hb = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ old = SelectObject(mem, hb);
+    {
+        Graphics g(mem);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+        SolidBrush bg(C(252, 252, 253));
+        g.FillRectangle(&bg, 0, 0, W, H);
+        {
+            Pen edge(C(214, 220, 232), 1.0f);
+            g.DrawRectangle(&edge, RectF(0.5f, 0.5f, (REAL)(W - 1), (REAL)(H - 1)));
+        }
+
+        DrawString1(g, L"详细信息", RectF((REAL)Sc(22), (REAL)Sc(12), (REAL)Sc(220), (REAL)Sc(26)),
+                    g_fDlgTitle, kTitle);
+        {
+            Pen pen(kLine, 1.0f);
+            g.DrawLine(&pen, (REAL)0, (REAL)Sc(46), (REAL)W, (REAL)Sc(46));
+        }
+
+        int labelW = Sc(70);
+        int top = Sc(54), rowH = Sc(38);
+        for (int i = 0; i < 6; ++i) {
+            int y = top + i * rowH;
+            DrawString1(g, kRowNames[i],
+                        RectF((REAL)Sc(22), (REAL)y, (REAL)labelW, (REAL)rowH), g_fDlgLabel, kFaint);
+            RectF vr((REAL)(Sc(22) + labelW), (REAL)y, (REAL)(W - Sc(44) - labelW), (REAL)rowH);
+            DrawString1(g, DetailValue(g_det.idx, i), vr, g_fDlgVal, kText);
+        }
+
+        // 底部按钮
+        DrawBtn(g, g_det.rLocate, L"打开所在位置", false, g_det.hover == 2, g_det.pressed && g_det.hover == 2);
+        DrawBtn(g, g_det.rCopy, L"复制路径", false, g_det.hover == 3, g_det.pressed && g_det.hover == 3);
+        DrawBtn(g, g_det.rClose, L"关闭", true, g_det.hover == 1, g_det.pressed && g_det.hover == 1);
+        DrawCloseGlyph(g, g_det.rCloseX, g_det.hover == 4);
+    }
+    BitBlt(hdc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(hb);
+    DeleteDC(mem);
+}
+
+static LRESULT CALLBACK DetailProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        PaintDetail(hwnd, hdc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (g_det.dragging) {
+            RECT r = g_det.dragRect;
+            int nx = r.left + (p.x - g_det.dragStart.x);
+            int ny = r.top + (p.y - g_det.dragStart.y);
+            SetWindowPos(hwnd, nullptr, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
+        }
+        int hv = 0;
+        if (InRect(g_det.rClose, p)) hv = 1;
+        else if (InRect(g_det.rLocate, p)) hv = 2;
+        else if (InRect(g_det.rCopy, p)) hv = 3;
+        else if (InRect(g_det.rCloseX, p)) hv = 4;
+        if (hv != g_det.hover) { g_det.hover = hv; InvalidateRect(hwnd, nullptr, FALSE); }
+        TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+        TrackMouseEvent(&tme);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (g_det.hover) { g_det.hover = 0; InvalidateRect(hwnd, nullptr, FALSE); }
+        return 0;
+    case WM_SETCURSOR: {
+        POINT p{}; GetCursorPos(&p); ScreenToClient(hwnd, &p);
+        if (InRect(g_det.rClose, p) || InRect(g_det.rCopy, p) || InRect(g_det.rLocate, p) ||
+            InRect(g_det.rCloseX, p)) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        return TRUE;
+    }
+    case WM_LBUTTONDOWN: {
+        POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        g_det.pressed = true;
+        if (p.y < Sc(46) && !InRect(g_det.rCloseX, p)) {
+            g_det.dragging = true;
+            g_det.dragStart = p;
+            GetWindowRect(hwnd, &g_det.dragRect);
+            SetCapture(hwnd);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        bool was = g_det.pressed;
+        g_det.pressed = false;
+        if (g_det.dragging) { g_det.dragging = false; ReleaseCapture(); return 0; }
+        if (!was) return 0;
+        if (InRect(g_det.rClose, p) || InRect(g_det.rCloseX, p)) {
+            DestroyWindow(hwnd);
+        } else if (InRect(g_det.rCopy, p)) {
+            CopyText(hwnd, g_items[g_det.idx].target.empty() ? g_items[g_det.idx].file
+                                                             : g_items[g_det.idx].target);
+        } else if (InRect(g_det.rLocate, p)) {
+            HWND save = g_hwnd;
+            g_hwnd = hwnd;
+            OpenLocation(g_det.idx);
+            g_hwnd = save;
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case WM_TIMER:
+        if (wp == 7) {
+            KillTimer(hwnd, 7);
+            if (!g_winShotPath.empty()) CaptureWindowTo(hwnd, g_winShotPath);
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) DestroyWindow(hwnd);
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        g_det.hwnd = nullptr;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void ShowDetail(HWND owner, int idx) {
+    if (idx < 0 || idx >= (int)g_items.size()) return;
+    g_det.idx = idx;
+    g_det.hover = 0;
+    g_det.pressed = false;
+    g_det.dragging = false;
+
+    int W = Sc(620), H = Sc(54 + 6 * 38 + 62);
+    RECT orc{}; GetWindowRect(owner, &orc);
+    int x = orc.left + ((orc.right - orc.left) - W) / 2;
+    int y = orc.top + ((orc.bottom - orc.top) - H) / 2;
+
+    float bw = Sc(112), bh = Sc(30), gap = Sc(8);
+    g_det.rClose  = RectF((REAL)(W - Sc(22) - bw), (REAL)(H - Sc(46)), (REAL)bw, (REAL)bh);
+    g_det.rCopy   = RectF((REAL)(W - Sc(22) - bw * 2 - gap), (REAL)(H - Sc(46)), (REAL)bw, (REAL)bh);
+    g_det.rLocate = RectF((REAL)(W - Sc(22) - bw * 3 - gap * 2), (REAL)(H - Sc(46)), (REAL)(bw + Sc(20)), (REAL)bh);
+    g_det.rCloseX = RectF((REAL)(W - Sc(40)), (REAL)Sc(10), (REAL)Sc(28), (REAL)Sc(28));
+
+    HWND h = CreateWindowExW(WS_EX_APPWINDOW, KWND_DETAIL, L"详细信息",
+                             WS_POPUP | WS_SYSMENU, x, y, W, H, owner, nullptr, g_hInst, nullptr);
+    if (!h) return;
+    g_det.hwnd = h;
+    int pref = 2;
+    DwmSetWindowAttribute(h, 33, &pref, sizeof(pref));
+    ShowWindow(h, SW_SHOW);
+    UpdateWindow(h);
+    EnableWindow(owner, FALSE);
+    if (g_captureDetail) SetTimer(h, 7, 420, nullptr);
+
+    MSG m;
+    while (g_det.hwnd && GetMessageW(&m, nullptr, 0, 0)) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+}
+
+// ---------------------------------------------------------------- 右键菜单 --
+static void ShowItemMenu(int idx, POINT pt) {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, 1, L"打开(&O)");
+    AppendMenuW(m, MF_STRING, 2, L"打开文件所在位置(&F)");
+    AppendMenuW(m, MF_STRING, 3, L"详细信息(&I)");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 4, L"从列表中移除(&R)");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 5, L"属性(&P)");
+    SetMenuDefaultItem(m, 1, FALSE);
+
+    SetForegroundWindow(g_hwnd);
+    int cmd = (int)TrackPopupMenuEx(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_LEFTALIGN,
+                                    pt.x, pt.y, g_hwnd, nullptr);
+    DestroyMenu(m);
+    if (cmd == 0) return;
+
+    switch (cmd) {
+    case 1: LaunchEntry(idx); break;
+    case 2: OpenLocation(idx); break;
+    case 3: ShowDetail(g_hwnd, idx); break;
+    case 4: {
+        wstring nm = g_items[idx].name;
+        if (MessageBoxW(g_hwnd, (L"从列表中移除「" + nm + L"」？\r\n\r\n（只从这个启动器的列表移除，不会删除原文件）").c_str(),
+                        KTITLE, MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
+            return;
+        if (g_items[idx].bmp) delete g_items[idx].bmp;
+        g_items.erase(g_items.begin() + idx);
+        SaveData();
+        Layout(false);
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+        break;
+    }
+    case 5: ShowProperties(idx); break;
+    }
+}
+
+static void ShowBackMenu(POINT pt) {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, 11, L"导入快捷方式…(&I)");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (g_sortByName ? MF_CHECKED : 0), 12, L"按名称排序(&N)");
+    AppendMenuW(m, MF_STRING | (!g_sortByName ? MF_CHECKED : 0), 13, L"按添加顺序(&A)");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 14, L"刷新图标(&R)\tF5");
+    AppendMenuW(m, MF_STRING, 16, L"扫描本文件夹中的快捷方式(&S)");
+    AppendMenuW(m, MF_STRING, 15, L"打开程序所在文件夹(&D)");
+
+    SetForegroundWindow(g_hwnd);
+    int cmd = (int)TrackPopupMenuEx(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_LEFTALIGN,
+                                    pt.x, pt.y, g_hwnd, nullptr);
+    DestroyMenu(m);
+    if (cmd == 0) return;
+
+    if (cmd == 11) {
+        SendMessageW(g_hwnd, WM_COMMAND, 9001, 0);
+    } else if (cmd == 12 || cmd == 13) {
+        g_sortByName = (cmd == 12);
+        SortItems();
+        SaveData();
+        Layout(false);
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+    } else if (cmd == 14) {
+        RefreshIcons();
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+    } else if (cmd == 16) {
+        size_t before = g_items.size();
+        ScanExeFolder();
+        if (g_items.size() == before)
+            MessageBoxW(g_hwnd, L"本文件夹中没有新的快捷方式。", KTITLE, MB_OK | MB_ICONINFORMATION);
+    } else if (cmd == 15) {
+        ShellExecuteW(g_hwnd, L"open", g_exeDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+}
+
+// ---------------------------------------------------------------- 导入对话框 --
+static void DoImport() {
+    wchar_t buf[65536] = {};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = L"快捷方式 (*.lnk;*.url)\0*.lnk;*.url\0程序 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0\0";
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = 65536;
+    ofn.lpstrTitle = L"选择要加入列表的快捷方式";
+    ofn.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST |
+                OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    vector<wstring> paths;
+    wstring dir = buf;
+    wchar_t* p = buf + dir.size() + 1;
+    if (*p == 0) {
+        paths.push_back(dir);
+    } else {
+        while (*p) {
+            wstring nm = p;
+            paths.push_back(dir + L"\\" + nm);
+            p += nm.size() + 1;
+        }
+    }
+    AddPaths(paths, false);
+}
+
+static bool SaveBmp(const wstring& path, HBITMAP hb);
+
+static void CaptureWindowTo(HWND h, const wstring& path) {
+    RECT rc{};
+    GetWindowRect(h, &rc);
+    int W = rc.right - rc.left, H = rc.bottom - rc.top;
+    if (W <= 0 || H <= 0) return;
+    HDC wdc = GetWindowDC(h);
+    HDC mdc = CreateCompatibleDC(wdc);
+    HBITMAP hb = CreateCompatibleBitmap(wdc, W, H);
+    HGDIOBJ oldb = SelectObject(mdc, hb);
+    PrintWindow(h, mdc, 2 /* PW_RENDERFULLCONTENT */);
+    SelectObject(mdc, oldb);
+    SaveBmp(path, hb);
+    DeleteObject(hb);
+    DeleteDC(mdc);
+    ReleaseDC(h, wdc);
+}
+
+// ---------------------------------------------------------------- 主窗口过程 --
+static void LaunchEntry(int idx);
+
+static void StartDrag() {
+    GetCursorPos(&g_ui.dragStart);
+    GetWindowRect(g_hwnd, &g_ui.dragRect);
+    g_ui.dragging = true;
+    SetCapture(g_hwnd);
+}
+
+static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        g_hwnd = hwnd;
+        // DPI
+        HDC hdc = GetDC(nullptr);
+        g_dpi = GetDeviceCaps(hdc, LOGPIXELSX);
+        ReleaseDC(nullptr, hdc);
+        if (g_dpi <= 0) g_dpi = 96;
+        BuildFonts();
+        LoadData();
+        Layout(true);
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        int nd = HIWORD(wp);
+        if (nd > 0 && nd != g_dpi) {
+            g_dpi = nd;
+            BuildFonts();
+            Layout(false);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc{}; GetClientRect(hwnd, &rc);
+        PaintAll(hdc, rc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case WM_MOUSEMOVE: {
+        POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (g_ui.dragging) {
+            POINT cur{}; GetCursorPos(&cur);
+            int nx = g_ui.dragRect.left + (cur.x - g_ui.dragStart.x);
+            int ny = g_ui.dragRect.top + (cur.y - g_ui.dragStart.y);
+            SetWindowPos(hwnd, nullptr, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
+        }
+        UpdateHover(p);
+        TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+        TrackMouseEvent(&tme);
+        return 0;
+    }
+
+    case WM_MOUSELEAVE:
+        if (g_ui.hoverCard != -1 || g_ui.hoverBtn != HT_NONE) {
+            g_ui.hoverCard = -1;
+            g_ui.hoverBtn = HT_NONE;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+
+    case WM_SETCURSOR: {
+        POINT p{}; GetCursorPos(&p); ScreenToClient(hwnd, &p);
+        if (HitButton(p) != HT_NONE || HitCard(p) >= 0) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        return TRUE;
+    }
+
+    case WM_LBUTTONDOWN: {
+        POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        SetFocus(hwnd);
+        int btn = HitButton(p);
+        if (btn != HT_NONE) {
+            g_ui.pressBtn = btn;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        int card = HitCard(p);
+        if (card >= 0) {
+            g_ui.pressCard = card;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (p.y < g_ui.headerH) {
+            StartDrag();
+            return 0;
+        }
+        return 0;
+    }
+
+    case WM_LBUTTONUP: {
+        POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (g_ui.dragging) { g_ui.dragging = false; ReleaseCapture(); return 0; }
+        int pressBtn = g_ui.pressBtn;
+        int pressCard = g_ui.pressCard;
+        g_ui.pressBtn = HT_NONE;
+        g_ui.pressCard = -1;
+        UpdateHover(p);
+
+        if (pressBtn != HT_NONE) {
+            InvalidateRect(hwnd, nullptr, FALSE);
+            if (!InRect(pressBtn == HT_IMPORT ? g_ui.rImport :
+                        pressBtn == HT_MIN ? g_ui.rMin : g_ui.rClose, p))
+                return 0;
+            if (pressBtn == HT_IMPORT) DoImport();
+            else if (pressBtn == HT_MIN) ShowWindow(hwnd, SW_MINIMIZE);
+            else if (pressBtn == HT_CLOSE) DestroyWindow(hwnd);
+            return 0;
+        }
+        if (pressCard >= 0 && pressCard == HitCard(p)) {
+            InvalidateRect(hwnd, nullptr, FALSE);
+            LaunchEntry(pressCard);
+        }
+        return 0;
+    }
+
+    case WM_RBUTTONUP: {
+        POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        int card = HitCard(p);
+        POINT sp = p;
+        ClientToScreen(hwnd, &sp);
+        if (card >= 0) ShowItemMenu(card, sp);
+        else ShowBackMenu(sp);
+        return 0;
+    }
+
+    case WM_MOUSEWHEEL: {
+        if (g_ui.maxScroll <= 0) return 0;
+        int delta = GET_WHEEL_DELTA_WPARAM(wp);
+        int step = Sc(52);
+        g_ui.scrollY -= (delta / WHEEL_DELTA) * step;
+        if (g_ui.scrollY < 0) g_ui.scrollY = 0;
+        if (g_ui.scrollY > g_ui.maxScroll) g_ui.scrollY = g_ui.maxScroll;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+
+    case WM_KEYDOWN: {
+        if (wp == VK_ESCAPE) { DestroyWindow(hwnd); return 0; }
+        if (wp == VK_F5) { RefreshIcons(); InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+        if (wp == VK_DOWN || wp == VK_UP) {
+            if (g_ui.maxScroll <= 0) return 0;
+            g_ui.scrollY += (wp == VK_DOWN ? Sc(30) : -Sc(30));
+            if (g_ui.scrollY < 0) g_ui.scrollY = 0;
+            if (g_ui.scrollY > g_ui.maxScroll) g_ui.scrollY = g_ui.maxScroll;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        return 0;
+    }
+
+    case WM_COMMAND:
+        if (LOWORD(wp) == 9001) { DoImport(); return 0; }
+        return 0;
+
+    case WM_DROPFILES: {
+        HDROP hd = (HDROP)wp;
+        UINT n = DragQueryFileW(hd, 0xFFFFFFFF, nullptr, 0);
+        vector<wstring> paths;
+        for (UINT i = 0; i < n; ++i) {
+            wchar_t path[MAX_PATH * 2];
+            if (DragQueryFileW(hd, i, path, MAX_PATH * 2)) {
+                wstring ext = ExtOf(path);
+                if (_wcsicmp(ext.c_str(), L".lnk") == 0 || _wcsicmp(ext.c_str(), L".url") == 0 ||
+                    _wcsicmp(ext.c_str(), L".exe") == 0)
+                    paths.push_back(path);
+            }
+        }
+        DragFinish(hd);
+        if (paths.empty())
+            MessageBoxW(hwnd, L"请拖入 .lnk 快捷方式（也支持 .exe / .url）。", KTITLE,
+                        MB_OK | MB_ICONINFORMATION);
+        else
+            AddPaths(paths, false);
+        return 0;
+    }
+
+    case WM_TIMER:
+        if (wp == 1 && !g_winShotPath.empty()) {
+            KillTimer(hwnd, 1);
+            CaptureWindowTo(hwnd, g_winShotPath);
+            DestroyWindow(hwnd);
+        } else if (wp == 3) {
+            KillTimer(hwnd, 3);
+            if (g_testLaunch >= 0) LaunchEntry(g_testLaunch);
+            return 0;
+        } else if (wp == 2) {
+            KillTimer(hwnd, 2);
+            g_captureDetail = true;
+            if (g_testDetail >= 0 && g_testDetail < (int)g_items.size())
+                ShowDetail(hwnd, g_testDetail);
+            DestroyWindow(hwnd);
+        }
+        return 0;
+
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------------------------------------------------------- 截图自检 --
+static bool SaveBmp(const wstring& path, HBITMAP hb) {
+    BITMAP bm{};
+    GetObject(hb, sizeof(bm), &bm);
+    int W = bm.bmWidth, H = std::abs(bm.bmHeight);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    vector<BYTE> px((size_t)W * H * 4);
+    HDC hdc = GetDC(nullptr);
+    GetDIBits(hdc, hb, 0, H, px.data(), &bi, DIB_RGB_COLORS);
+    ReleaseDC(nullptr, hdc);
+    DWORD imgSize = (DWORD)px.size();
+    BITMAPFILEHEADER fh{};
+    fh.bfType = 0x4D42;
+    fh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    fh.bfSize = fh.bfOffBits + imgSize;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD wr = 0;
+    WriteFile(f, &fh, sizeof(fh), &wr, nullptr);
+    WriteFile(f, &bi.bmiHeader, sizeof(BITMAPINFOHEADER), &wr, nullptr);
+    WriteFile(f, px.data(), imgSize, &wr, nullptr);
+    CloseHandle(f);
+    return true;
+}
+
+static void DoShot(const wstring& out, int hover) {
+    g_dpi = 96;
+    BuildFonts();
+    LoadData();
+    g_ui.hoverCard = (hover >= 0 && hover < (int)g_items.size()) ? hover : -1;
+    Layout(false);
+
+    HDC hdc = GetDC(nullptr);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = g_ui.W; bi.bmiHeader.biHeight = -g_ui.H;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP hb = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HDC mem = CreateCompatibleDC(hdc);
+    HGDIOBJ old = SelectObject(mem, hb);
+    {
+        Graphics g(mem);
+        PaintContent(g, g_ui.W, g_ui.H);
+    }
+    SelectObject(mem, old);
+    SaveBmp(out, hb);
+    DeleteObject(hb);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, hdc);
+}
+
+// ---------------------------------------------------------------- 入口 --
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    g_hInst = hInst;
+    {
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        typedef BOOL(WINAPI * PFN_SetCtx)(HANDLE);
+        PFN_SetCtx pSetCtx = u32 ? (PFN_SetCtx)GetProcAddress(u32, "SetProcessDpiAwarenessContext") : nullptr;
+        if (pSetCtx) pSetCtx((HANDLE)-4);   // PER_MONITOR_AWARE_V2
+        else SetProcessDPIAware();
+    }
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+
+    wchar_t path[MAX_PATH * 2];
+    GetModuleFileNameW(nullptr, path, MAX_PATH * 2);
+    g_exePath = path;
+    g_exeDir = DirOf(g_exePath);
+    if (g_exeDir.empty()) g_exeDir = L".";
+    g_dataPath = g_exeDir + L"\\" + KDATA;
+
+    // 命令行（自检用）
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    wstring shotPath;
+    int hoverIdx = -1;
+    bool dump = false;
+    if (argv) {
+        for (int i = 1; i < argc; ++i) {
+            wstring a = argv[i];
+            if (a == L"--dump") dump = true;
+            else if (a.rfind(L"--shot=", 0) == 0) shotPath = a.substr(7);
+            else if (a.rfind(L"--win=", 0) == 0) g_winShotPath = a.substr(6);
+            else if (a.rfind(L"--detail=", 0) == 0) g_testDetail = _wtoi(a.c_str() + 9);
+            else if (a.rfind(L"--launch=", 0) == 0) g_testLaunch = _wtoi(a.c_str() + 9);
+            else if (a.rfind(L"--hover=", 0) == 0) hoverIdx = _wtoi(a.c_str() + 8);
+        }
+        LocalFree(argv);
+    }
+    GdiplusStartupInput gsi;
+    ULONG_PTR token = 0;
+    GdiplusStartup(&token, &gsi, nullptr);
+
+    if (dump) {
+        BuildFonts();
+        LoadData();
+        FILE* f = nullptr;
+        _wfopen_s(&f, (g_exeDir + L"\\dump.txt").c_str(), L"w, ccs=UTF-8");
+        if (f) {
+            fwprintf(f, L"exe=%ls\r\ndir=%ls\r\ncount=%d\r\n\r\n", g_exePath.c_str(), g_exeDir.c_str(),
+                     (int)g_items.size());
+            for (auto& e : g_items) {
+                fwprintf(f, L"[%ls]\r\n  file=%ls\r\n  target=%ls\r\n  workdir=%ls\r\n  args=%ls\r\n  icon=%ls\r\n  desc=%ls\r\n",
+                         e.name.c_str(), e.file.c_str(), e.target.c_str(), e.workdir.c_str(),
+                         e.args.c_str(), e.iconloc.c_str(), e.desc.c_str());
+            }
+            fclose(f);
+        }
+        return 0;
+    }
+    if (!shotPath.empty()) {
+        DoShot(shotPath, hoverIdx);
+        return 0;
+    }
+
+    // 单实例
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\AppLauncherPortable_1_0");
+    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND old = FindWindowW(KWND, nullptr);
+        if (old) {
+            ShowWindow(old, SW_RESTORE);
+            SetForegroundWindow(old);
+        }
+        return 0;
+    }
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_DROPSHADOW | CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = MainProc;
+    wc.hInstance = hInst;
+    wc.hIcon = LoadIconW(hInst, L"IDI_MAIN");
+    wc.hIconSm = wc.hIcon;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = KWND;
+    RegisterClassExW(&wc);
+
+    WNDCLASSEXW wd{};
+    wd.cbSize = sizeof(wd);
+    wd.style = CS_DROPSHADOW;
+    wd.lpfnWndProc = DetailProc;
+    wd.hInstance = hInst;
+    wd.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wd.lpszClassName = KWND_DETAIL;
+    RegisterClassExW(&wd);
+
+    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, KWND, KTITLE, WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX,
+                                0, 0, 520, 400, nullptr, nullptr, hInst, nullptr);
+    if (!hwnd) return 0;
+
+    int pref = 2; // DWMWCP_ROUND
+    DwmSetWindowAttribute(hwnd, 33, &pref, sizeof(pref));
+    DragAcceptFiles(hwnd, TRUE);
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+    SetForegroundWindow(hwnd);
+
+    EnsureSelfShortcut();
+    if (!g_winShotPath.empty()) SetTimer(hwnd, g_testDetail >= 0 ? 2 : 1, 450, nullptr);
+    else if (g_testLaunch >= 0) SetTimer(hwnd, 3, 350, nullptr);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    GdiplusShutdown(token);
+    CoUninitialize();
+    return 0;
+}
