@@ -14,6 +14,8 @@
 #include <shlwapi.h>
 #include <commdlg.h>
 #include <dwmapi.h>
+#include <ole2.h>
+#include <objidl.h>
 #include <gdiplus.h>
 #include <string>
 #include <vector>
@@ -42,11 +44,13 @@ static wstring g_exePath, g_exeDir, g_dataPath;
 static int     g_dpi = 96;
 static bool    g_sortByName = true;
 static bool    g_quitting = false;
+static wstring g_statusMsg;      // 状态栏临时提示（几秒后自动消失）
 
 // 自检/截图用
 static wstring g_winShotPath;
 static int     g_testDetail = -1;
 static int     g_testLaunch = -1;
+static int     g_testToDesktop = -1;
 static bool    g_captureDetail = false;
 static void CaptureWindowTo(HWND h, const wstring& path);
 
@@ -103,6 +107,7 @@ struct Ui {
     bool dragging = false;
     POINT dragStart{};
     RECT  dragRect{};
+    POINT pressPt{};           // 在卡片上按下时的屏幕坐标（判断是否拖出）
     RectF rImport, rMin, rClose;
 } g_ui;
 
@@ -935,8 +940,11 @@ static void PaintContent(Graphics& g, int W, int H) {
             } else {
                 s = L"位置：" + e.file;
             }
+        } else if (!g_statusMsg.empty()) {
+            s = g_statusMsg;
+            col = C(22, 104, 66);
         } else {
-            s = L"左键启动 · 右键菜单 · 可拖入 .lnk 添加";
+            s = L"左键启动 · 右键菜单 · 可拖入 .lnk 添加 · 拖出可放回桌面";
         }
         RectF rf((REAL)g_ui.padX, (REAL)(H - g_ui.footerH), (REAL)(W - g_ui.padX * 2), (REAL)g_ui.footerH);
         DrawString1(g, s, rf, g_fFoot, col);
@@ -1107,6 +1115,321 @@ static void RelocateEntry(int idx) {
     LoadEntryIcon(e);
     SaveData();
     Layout(false);
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+// ------------------------------------------------- 拖出到桌面 / 还原桌面快捷方式 --
+static void SetStatus(const wstring& msg) {
+    g_statusMsg = msg;
+    if (g_hwnd) {
+        SetTimer(g_hwnd, 9, 5000, nullptr);
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+    }
+}
+
+static wstring SafeFileName(const wstring& s) {
+    wstring out;
+    for (wchar_t c : s) {
+        if (c < 32 || wcschr(L"<>:\"/\\|?*", c)) out.push_back(L'_');
+        else out.push_back(c);
+    }
+    while (!out.empty() && (out.back() == L' ' || out.back() == L'.')) out.pop_back();
+    if (out.empty()) out = L"快捷方式";
+    return out;
+}
+
+// 按条目持久化的「配方」生成标准 .lnk（不依赖源文件是否存在）
+static bool CreateLinkFile(const wstring& outLnk, const Entry& e) {
+    if (e.target.empty() || !FileExists(e.target)) return false;
+    IShellLinkW* psl = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&psl)))
+        return false;
+    psl->SetPath(e.target.c_str());
+    if (!e.args.empty()) psl->SetArguments(e.args.c_str());
+    wstring dir = e.workdir.empty() ? DirOf(e.target) : e.workdir;
+    psl->SetWorkingDirectory(dir.c_str());
+    if (!e.desc.empty()) psl->SetDescription(e.desc.c_str());
+    wstring icon = e.iconloc.empty() ? (e.target + L",0") : e.iconloc;
+    if (icon.find(L',') == wstring::npos) icon += L",0";
+    psl->SetIconLocation(icon.c_str(), 0);
+    if (e.runAs) {
+        IShellLinkDataList* dl = nullptr;
+        if (SUCCEEDED(psl->QueryInterface(IID_IShellLinkDataList, (void**)&dl))) {
+            DWORD flags = 0;
+            if (SUCCEEDED(dl->GetFlags(&flags))) dl->SetFlags(flags | SLDF_RUNAS_USER);
+            dl->Release();
+        }
+    }
+    IPersistFile* ppf = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, (void**)&ppf))) {
+        ok = SUCCEEDED(ppf->Save(outLnk.c_str(), TRUE));
+        ppf->Release();
+    }
+    psl->Release();
+    return ok;
+}
+
+// ---- 极简 CF_HDROP 数据对象：把 .lnk 交给 shell 拖放 ----
+class FileDropData : public IDataObject {
+    LONG m_ref = 1;
+    wstring m_path;
+public:
+    explicit FileDropData(const wstring& p) : m_path(p) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IDataObject)) {
+            *ppv = static_cast<IDataObject*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG c = InterlockedDecrement(&m_ref);
+        if (c == 0) delete this;
+        return (ULONG)c;
+    }
+    HRESULT STDMETHODCALLTYPE GetData(FORMATETC* pfe, STGMEDIUM* pstg) override {
+        if (!pfe || !pstg) return E_POINTER;
+        if (pfe->cfFormat != CF_HDROP || !(pfe->tymed & TYMED_HGLOBAL) || pfe->dwAspect != DVASPECT_CONTENT)
+            return DV_E_FORMATETC;
+        SIZE_T strBytes = (m_path.size() + 2) * sizeof(wchar_t);
+        HGLOBAL h = GlobalAlloc(GHND, sizeof(DROPFILES) + strBytes);
+        if (!h) return E_OUTOFMEMORY;
+        DROPFILES* df = (DROPFILES*)GlobalLock(h);
+        if (!df) { GlobalFree(h); return E_OUTOFMEMORY; }
+        df->pFiles = sizeof(DROPFILES);
+        df->fWide = TRUE;
+        wchar_t* dst = (wchar_t*)((BYTE*)df + sizeof(DROPFILES));
+        memcpy(dst, m_path.c_str(), (m_path.size() + 1) * sizeof(wchar_t));
+        GlobalUnlock(h);
+        pstg->tymed = TYMED_HGLOBAL;
+        pstg->hGlobal = h;
+        pstg->pUnkForRelease = nullptr;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC*, STGMEDIUM*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC* pfe) override {
+        if (!pfe) return E_POINTER;
+        if (pfe->cfFormat == CF_HDROP && (pfe->tymed & TYMED_HGLOBAL) && pfe->dwAspect == DVASPECT_CONTENT)
+            return S_OK;
+        return DV_E_FORMATETC;
+    }
+    HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(FORMATETC*, FORMATETC* pfeOut) override {
+        if (!pfeOut) return E_POINTER;
+        pfeOut->ptd = nullptr;
+        return DATA_S_SAMEFORMATETC;
+    }
+    HRESULT STDMETHODCALLTYPE SetData(FORMATETC*, STGMEDIUM*, BOOL) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD dir, IEnumFORMATETC** ppenum) override;
+    HRESULT STDMETHODCALLTYPE DAdvise(FORMATETC*, DWORD, IAdviseSink*, DWORD*) override { return OLE_E_ADVISENOTSUPPORTED; }
+    HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) override { return OLE_E_ADVISENOTSUPPORTED; }
+    HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA**) override { return OLE_E_ADVISENOTSUPPORTED; }
+};
+
+class FormatEnum : public IEnumFORMATETC {
+    LONG m_ref = 1;
+    UINT m_pos = 0;
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IEnumFORMATETC)) {
+            *ppv = static_cast<IEnumFORMATETC*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG c = InterlockedDecrement(&m_ref);
+        if (c == 0) delete this;
+        return (ULONG)c;
+    }
+    HRESULT STDMETHODCALLTYPE Next(ULONG celt, FORMATETC* rgelt, ULONG* pceltFetched) override {
+        if (pceltFetched) *pceltFetched = 0;
+        if (!rgelt && celt) return E_POINTER;
+        ULONG got = 0;
+        while (got < celt && m_pos < 1) {
+            rgelt[got].cfFormat = CF_HDROP;
+            rgelt[got].ptd = nullptr;
+            rgelt[got].dwAspect = DVASPECT_CONTENT;
+            rgelt[got].lindex = -1;
+            rgelt[got].tymed = TYMED_HGLOBAL;
+            ++got;
+            ++m_pos;
+        }
+        if (pceltFetched) *pceltFetched = got;
+        return (got == celt) ? S_OK : S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE Skip(ULONG celt) override {
+        m_pos = (UINT)std::min<ULONGLONG>(1, (ULONGLONG)m_pos + celt);
+        return (m_pos >= 1) ? S_OK : S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE Reset() override { m_pos = 0; return S_OK; }
+    HRESULT STDMETHODCALLTYPE Clone(IEnumFORMATETC** ppenum) override {
+        if (!ppenum) return E_POINTER;
+        FormatEnum* c = new FormatEnum();
+        c->m_pos = m_pos;
+        *ppenum = c;
+        return S_OK;
+    }
+};
+
+HRESULT FileDropData::EnumFormatEtc(DWORD dir, IEnumFORMATETC** ppenum) {
+    if (!ppenum) return E_POINTER;
+    if (dir != DATADIR_GET) { *ppenum = nullptr; return E_NOTIMPL; }
+    *ppenum = new FormatEnum();
+    return S_OK;
+}
+
+class DropSrc : public IDropSource {
+    LONG m_ref = 1;
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IDropSource)) {
+            *ppv = static_cast<IDropSource*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG c = InterlockedDecrement(&m_ref);
+        if (c == 0) delete this;
+        return (ULONG)c;
+    }
+    HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL esc, DWORD keys) override {
+        if (esc) return DRAGDROP_S_CANCEL;
+        if (!(keys & MK_LBUTTON)) return DRAGDROP_S_DROP;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD) override { return DRAGDROP_S_USEDEFAULTCURSORS; }
+};
+
+// ---- 桌面文件夹与「拖放前后对比」 ----
+static vector<wstring> DesktopDirs() {
+    vector<wstring> dirs;
+    wchar_t buf[MAX_PATH];
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, 0, buf))) dirs.push_back(buf);
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_DESKTOPDIRECTORY, nullptr, 0, buf))) dirs.push_back(buf);
+    return dirs;
+}
+
+struct LinkStamp { wstring path; ULONGLONG mtime; };
+
+static vector<LinkStamp> SnapshotDesktopLinks() {
+    vector<LinkStamp> out;
+    for (const auto& d : DesktopDirs()) {
+        WIN32_FIND_DATAW fd{};
+        wstring pat = d + L"\\*.lnk";
+        HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            ULONGLONG t = ((ULONGLONG)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
+            out.push_back({ d + L"\\" + fd.cFileName, t });
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    return out;
+}
+
+// 拖放结束后，桌面上新增或被覆盖写过的那个 .lnk 就是这次拖出去的
+static wstring FindNewDesktopLink(const vector<LinkStamp>& before) {
+    wstring best;
+    ULONGLONG bestTime = 0;
+    for (const auto& cur : SnapshotDesktopLinks()) {
+        bool seen = false;
+        for (const auto& b : before) {
+            if (_wcsicmp(b.path.c_str(), cur.path.c_str()) == 0 && b.mtime == cur.mtime) { seen = true; break; }
+        }
+        if (!seen && cur.mtime >= bestTime) { bestTime = cur.mtime; best = cur.path; }
+    }
+    return best;
+}
+
+// 从卡片拖出：用 OLE 拖放把 .lnk 交给资源管理器（可见拖拽影像，可放到桌面或任意文件夹）
+static void DragOutEntry(int idx) {
+    if (idx < 0 || idx >= (int)g_items.size()) return;
+    Entry& e = g_items[idx];
+
+    wstring payload;   // 真正交给 shell 的文件路径
+    wstring tempLnk;   // 临时生成的 .lnk，拖完即删
+
+    if (!e.target.empty() && FileExists(e.target)) {
+        wstring cacheDir = g_exeDir + L"\\" + KLINKCACHE;
+        CreateDirectoryW(cacheDir.c_str(), nullptr);
+        wstring out = cacheDir + L"\\" + SafeFileName(e.name) + L".lnk";
+        if (CreateLinkFile(out, e)) { payload = out; tempLnk = out; }
+    }
+    if (payload.empty() && !e.file.empty() && FileExists(e.file)) payload = e.file;  // UWP 等无目标链接
+    if (payload.empty()) {
+        MessageBoxW(g_hwnd, L"这个条目当前没有可用的目标，无法拖出。\r\n可以先右键「重新定位…」指定程序位置。",
+                    KTITLE, MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    vector<LinkStamp> before = SnapshotDesktopLinks();
+
+    FileDropData* data = new FileDropData(payload);
+    DropSrc* src = new DropSrc();
+    DWORD effect = 0;
+    HRESULT hr = SHDoDragDrop(g_hwnd, data, src, DROPEFFECT_COPY, &effect);
+    if (FAILED(hr)) {
+        effect = 0;
+        hr = DoDragDrop(data, src, DROPEFFECT_COPY, &effect);
+    }
+    data->Release();
+    src->Release();
+    if (!tempLnk.empty()) DeleteFileW(tempLnk.c_str());
+
+    if (FAILED(hr) || effect == DROPEFFECT_NONE) return;   // 用户取消
+
+    wstring landed = FindNewDesktopLink(before);
+    if (!landed.empty()) {
+        Entry& cur = g_items[idx];
+        cur.file = landed;     // 来源同步为桌面上的新快捷方式
+        cur.isLink = true;
+        cur.owned = false;
+        SaveData();
+        SetStatus(L"已放回桌面：" + landed);
+    } else {
+        SetStatus(L"已拖出快捷方式");
+    }
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+// 右键「发送到桌面快捷方式」与 --to-desktop 自检共用
+static void RestoreToDesktop(int idx) {
+    if (idx < 0 || idx >= (int)g_items.size()) return;
+    Entry& e = g_items[idx];
+    vector<wstring> dirs = DesktopDirs();
+    if (dirs.empty()) {
+        MessageBoxW(g_hwnd, L"找不到桌面文件夹。", KTITLE, MB_OK | MB_ICONWARNING);
+        return;
+    }
+    wstring target = dirs[0] + L"\\" + SafeFileName(e.name) + L".lnk";
+    bool ok = false;
+    if (!e.target.empty() && FileExists(e.target)) ok = CreateLinkFile(target, e);
+    else if (!e.file.empty() && FileExists(e.file)) ok = CopyFileW(e.file.c_str(), target.c_str(), FALSE) != 0;
+    if (!ok) {
+        MessageBoxW(g_hwnd, L"无法在桌面创建快捷方式：目标程序不可用。\r\n可以先右键「重新定位…」。",
+                    KTITLE, MB_OK | MB_ICONWARNING);
+        return;
+    }
+    e.file = target;
+    e.isLink = true;
+    e.owned = false;
+    SaveData();
+    SetStatus(L"已创建桌面快捷方式：" + target);
     InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
@@ -1379,6 +1702,7 @@ static void ShowItemMenu(int idx, POINT pt) {
     AppendMenuW(m, MF_STRING, 2, L"打开文件所在位置(&F)");
     AppendMenuW(m, MF_STRING, 3, L"详细信息(&I)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 7, L"发送到桌面快捷方式(&D)");
     AppendMenuW(m, MF_STRING, 6, L"重新定位…(&L)");
     AppendMenuW(m, MF_STRING, 4, L"从列表中移除(&R)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -1410,6 +1734,7 @@ static void ShowItemMenu(int idx, POINT pt) {
     }
     case 5: ShowProperties(idx); break;
     case 6: RelocateEntry(idx); break;
+    case 7: RestoreToDesktop(idx); break;
     }
 }
 
@@ -1555,6 +1880,17 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetWindowPos(hwnd, nullptr, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             return 0;
         }
+        if (g_ui.pressCard >= 0) {
+            POINT cur{}; GetCursorPos(&cur);
+            if (abs(cur.x - g_ui.pressPt.x) > Sc(7) || abs(cur.y - g_ui.pressPt.y) > Sc(7)) {
+                int idx = g_ui.pressCard;
+                g_ui.pressCard = -1;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                DragOutEntry(idx);           // 模态拖放，返回时已完成落点
+                return 0;
+            }
+        }
         UpdateHover(p);
         TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
         TrackMouseEvent(&tme);
@@ -1591,6 +1927,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int card = HitCard(p);
         if (card >= 0) {
             g_ui.pressCard = card;
+            GetCursorPos(&g_ui.pressPt);
+            SetCapture(hwnd);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -1604,6 +1942,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONUP: {
         POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         if (g_ui.dragging) { g_ui.dragging = false; ReleaseCapture(); return 0; }
+        if (GetCapture() == hwnd) ReleaseCapture();
         int pressBtn = g_ui.pressBtn;
         int pressCard = g_ui.pressCard;
         g_ui.pressBtn = HT_NONE;
@@ -1693,6 +2032,16 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, 1);
             CaptureWindowTo(hwnd, g_winShotPath);
             DestroyWindow(hwnd);
+        } else if (wp == 9) {
+            KillTimer(hwnd, 9);
+            g_statusMsg.clear();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        } else if (wp == 4) {
+            KillTimer(hwnd, 4);
+            if (g_testToDesktop >= 0) RestoreToDesktop(g_testToDesktop);
+            DestroyWindow(hwnd);
+            return 0;
         } else if (wp == 3) {
             KillTimer(hwnd, 3);
             if (g_testLaunch >= 0) LaunchEntry(g_testLaunch);
@@ -1801,7 +2150,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (pSetCtx) pSetCtx((HANDLE)-4);   // PER_MONITOR_AWARE_V2
         else SetProcessDPIAware();
     }
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    OleInitialize(nullptr);   // STA + OLE 拖放所需
 
     wchar_t path[MAX_PATH * 2];
     GetModuleFileNameW(nullptr, path, MAX_PATH * 2);
@@ -1827,6 +2176,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             else if (a.rfind(L"--launch=", 0) == 0) g_testLaunch = _wtoi(a.c_str() + 9);
             else if (a.rfind(L"--hover=", 0) == 0) hoverIdx = _wtoi(a.c_str() + 8);
             else if (a.rfind(L"--mklink=", 0) == 0) mklinkArg = a.substr(9);
+            else if (a.rfind(L"--to-desktop=", 0) == 0) g_testToDesktop = _wtoi(a.c_str() + 13);
         }
         LocalFree(argv);
     }
@@ -1913,6 +2263,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     EnsureSelfShortcut();
     if (!g_winShotPath.empty()) SetTimer(hwnd, g_testDetail >= 0 ? 2 : 1, 450, nullptr);
     else if (g_testLaunch >= 0) SetTimer(hwnd, 3, 350, nullptr);
+    else if (g_testToDesktop >= 0) SetTimer(hwnd, 4, 350, nullptr);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
@@ -1920,6 +2271,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         DispatchMessageW(&msg);
     }
     GdiplusShutdown(token);
-    CoUninitialize();
+    OleUninitialize();
     return 0;
 }
